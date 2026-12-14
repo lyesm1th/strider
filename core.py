@@ -61,7 +61,9 @@ def init(c):
  c.execute('CREATE INDEX IF NOT EXISTS idx_participants_document ON participants(document_id,version_id)')
  for category in ('Склад/логістика','Промисловість','Комерція','Житло','Інфраструктура','Інше','Невідомо'):
   c.execute('INSERT OR IGNORE INTO dictionaries VALUES(?,?)',('category',category))
- c.execute('PRAGMA user_version=3');c.commit()
+ from edessb_details import fresh_schema
+ fresh_schema(c)
+ c.execute('PRAGMA user_version=4');c.commit()
 def password(p,salt=None):
  salt=salt or secrets.token_hex(16);return salt+'$'+hashlib.pbkdf2_hmac('sha256',p.encode(),salt.encode(),250000).hex()
 def check_password(p,stored):return hmac.compare_digest(password(p,stored.split('$')[0]),stored)
@@ -139,7 +141,10 @@ def ingest(c,source,rows,checksum='',period='',fail=False):
     if re.fullmatch(r'\d{8}',p.get('code','')):
      c.execute('INSERT OR IGNORE INTO companies(code,name) VALUES(?,?)',(p['code'],p['name']));cid=c.execute('SELECT id FROM companies WHERE code=?',(p['code'],)).fetchone()[0]
     c.execute('INSERT OR IGNORE INTO participants(document_id,version_id,company_id,name,role) VALUES(?,?,?,?,?)',(did,vid,cid,p['name'],p['role']))
-   if old and (not old['modified'] or not x.get('modified') or old['modified']==x.get('modified')):
+   archive_promotes_live=(source=='edessb' and old and str(old['url']).startswith('https://e-construction.gov.ua/document_detail/')
+                          and str(x.get('url','')).startswith('https://data.gov.ua/') and bool(x.get('modified'))
+                          and x['modified']>=(old['modified'] or ''))
+   if old and not archive_promotes_live and (not old['modified'] or not x.get('modified') or old['modified']==x.get('modified')):
     c.execute('INSERT INTO conflicts(object_id,document_id,reason,payload) VALUES(?,?,?,?)',(oid,did,'Неясний порядок версій',json.dumps(x,ensure_ascii=False)));stats['conflicts']+=1;continue
    if old and x['modified']<old['modified']:continue
    for k in ('number','type','state','issued','modified','url'):
@@ -149,7 +154,7 @@ def ingest(c,source,rows,checksum='',period='',fail=False):
    for k in ('title','address','region','locality','category','work_type','consequence','lat','lon'):
     if k not in x:continue
     f=c.execute('SELECT * FROM object_fact_state WHERE object_id=? AND field=?',(oid,k)).fetchone();v=json.dumps(x[k],ensure_ascii=False);date=x.get('modified')
-    if not f or f['value']==v or (date and f['observed'] and date>f['observed']):
+    if not f or f['value']==v or (date and f['observed'] and (date>f['observed'] or (archive_promotes_live and date==f['observed']))):
      if f and f['value']==v and f['observed'] and (not date or date<f['observed']):continue
      c.execute(f'UPDATE objects SET {k}=? WHERE id=?',(x[k],oid));c.execute('INSERT INTO object_fact_state VALUES(?,?,?,?,?) ON CONFLICT(object_id,field) DO UPDATE SET version_id=excluded.version_id,observed=excluded.observed,value=excluded.value',(oid,k,vid,date,v))
     elif not date or not f['observed'] or date==f['observed']:

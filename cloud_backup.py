@@ -388,3 +388,92 @@ if __name__ == '__main__':
         print(download(read_json(a.root / 'config' / 'cloud.json'), a.restore_key, a.output, root=a.root))
     else:
         print(json.dumps(run_once(a.root, a.force), ensure_ascii=False, indent=2))
+
+
+def export_portable(root, destination, *, sync_folder=False):
+    """A versioned offline ZIP; no credentials, live WAL, caches or settings."""
+    import tempfile
+    import zipfile
+    root = Path(root).resolve()
+    db = database_path(root)
+    if not db.is_file():
+        raise FileNotFoundError('Робочу базу ще не створено')
+    stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    unique = uuid.uuid4().hex[:12]
+    dest = Path(destination).resolve()
+    if sync_folder:
+        if not dest.is_dir() or dest == root or root in dest.parents or dest in root.parents:
+            raise ValueError('Виберіть окрему наявну папку синхронізації поза каталогом Strider')
+        dest = dest / f'Strider-{stamp}-{unique}.zip'
+    if dest.suffix.lower() != '.zip' or not dest.parent.is_dir() or dest.exists():
+        raise ValueError('Виберіть новий ZIP-файл у наявній папці')
+    stage = root/'backups'
+    stage.mkdir(parents=True,exist_ok=True)
+    db_size=db.stat().st_size
+    wal=Path(str(db)+'-wal')
+    try:db_size+=wal.stat().st_size
+    except FileNotFoundError:pass
+    # Conservative preflight; avoid creating a half-written transfer during low disk.
+    if shutil.disk_usage(stage).free < 2*db_size:
+        raise OSError('Замало місця для перевіреної SQLite-копії')
+    with tempfile.TemporaryDirectory(prefix='portable-',dir=stage) as td:
+        snapshot_path=Path(td)/'real.sqlite3'
+        deadline=time.monotonic()+600
+        def progress(status,remaining,total):
+            if time.monotonic()>deadline:
+                raise TimeoutError('Знімок SQLite не завершився за 10 хвилин')
+        with closing(sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True,timeout=30)) as src, \
+             closing(sqlite3.connect(snapshot_path,timeout=30)) as copy:
+            src.backup(copy,pages=256,sleep=.05,progress=progress)
+            copy.execute('PRAGMA journal_mode=DELETE')
+            copy.execute('PRAGMA secure_delete=ON')
+            tables={r[0] for r in copy.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in ('sessions','import_previews'):
+                if table in tables:copy.execute('DELETE FROM '+table)
+            if 'users' in tables:copy.execute("UPDATE users SET password=''")
+            reports=[r[0] for r in copy.execute('SELECT filename FROM national_reports ORDER BY run_id')] if 'national_reports' in tables else []
+            copy.commit()
+            copy.execute('VACUUM')
+        verify(snapshot_path)
+        members=[('data/database/real.sqlite3',snapshot_path)]
+        for name in reports:
+            if not re.fullmatch(r'strider-ukraine-\d{4}-\d{2}-\d+\.jsonl\.gz',name):
+                raise ValueError('Невірне ім’я файлу звіту')
+            path=root/'reports'/name
+            if not path.is_file() or path.is_symlink():
+                raise FileNotFoundError('У базі є звіт, але його файл відсутній: '+name)
+            members.append(('reports/'+name,path))
+        # Include a ZIP overhead margin; compression only decreases these usual payloads.
+        if shutil.disk_usage(dest.parent).free < sum(p.stat().st_size for _,p in members)+16*1024**2:
+            raise OSError('Замало місця у папці призначення')
+        tmp=dest.parent/('.strider-export-'+unique+'.tmp')
+        manifest={'schema':'strider/portable-v1','created_utc':utc(),'accounts':'passwords_removed','files':[]}
+        try:
+            with zipfile.ZipFile(tmp,'x',allowZip64=True) as z:
+                for name,path in members:
+                    info=zipfile.ZipInfo(name)
+                    info.compress_type=zipfile.ZIP_STORED if name.endswith('.gz') else zipfile.ZIP_DEFLATED
+                    h=hashlib.sha256()
+                    size=0
+                    with path.open('rb') as f,z.open(info,'w',force_zip64=True) as out:
+                        for chunk in iter(lambda:f.read(1024*1024),b''):
+                            h.update(chunk)
+                            size+=len(chunk)
+                            out.write(chunk)
+                    manifest['files'].append({'path':name,'bytes':size,'sha256':h.hexdigest()})
+                z.writestr('manifest.json',json.dumps(manifest,ensure_ascii=False,indent=2))
+                z.writestr('RESTORE.txt',
+                    'Зупиніть Strider. Розпакуйте data і reports в окремий профіль Strider. '
+                    'Перед заміною наявної бази збережіть її та не залишайте старі WAL/SHM. '
+                    'Створіть нового адміністратора з новим іменем у лаунчері. '
+                    'Старі паролі та сесії не переносяться. ZIP містить робочі дані; зберігайте приватно.')
+            with tmp.open('rb+') as f:os.fsync(f.fileno())
+            if dest.exists():
+                raise FileExistsError('Файл призначення вже існує')
+            if os.name=='nt':
+                os.rename(tmp,dest) # Windows rename fails if destination already exists
+            else:
+                os.link(tmp,dest) # atomic no-clobber on local/POSIX filesystems
+            return {'path':str(dest),'reports':len(reports),'bytes':dest.stat().st_size,'sync_folder':sync_folder}
+        finally:
+            tmp.unlink(missing_ok=True)

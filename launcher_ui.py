@@ -11,10 +11,10 @@ import uuid
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, messagebox, simpledialog, filedialog
 
 from launcher_engine import Runtime, singleton, DEFAULT_ROOT, read_json, atomic_json, console_python
-from cloud_backup import run_once, test_connection, list_backups, download, validated_endpoint, error_label
+from cloud_backup import run_once, test_connection, list_backups, download, validated_endpoint, error_label, export_portable
 
 
 class GlassButton:
@@ -206,12 +206,42 @@ class Window:
         if self.busy:return
         menu=tk.Menu(self.root,tearoff=False,bg='#2d2832',fg='#f5f1f6',activebackground='#9f293d',activeforeground='white',font=('Segoe UI',11))
         menu.add_command(label='Створити копію зараз',command=lambda:self.submit('backup',lambda:run_once(self.home,True)))
+        menu.add_command(label='Експорт бази та звітів у ZIP…',command=self.portable_export)
+        menu.add_command(label='Підключити приватну папку синхронізації…',command=self.choose_sync_folder)
+        menu.add_command(label='Зберегти ZIP у підключену папку',command=lambda:self.portable_export(True))
         menu.add_command(label='Відновити з хмари',command=self.restore)
         menu.add_command(label='Створити адміністратора',command=self.admin)
         menu.add_command(label='Автоперевірка при запуску: '+('увімкнено' if self.auto_check.get() else 'вимкнено'),command=self.toggle_startup)
         menu.add_separator();menu.add_command(label='Завершити роботу',command=self.close)
         try:menu.tk_popup(self.root.winfo_rootx()+342,self.root.winfo_rooty()+500)
         finally:menu.grab_release()
+
+    def choose_sync_folder(self):
+        if self.busy:return
+        if not messagebox.askyesno('Strider', 'Виберіть приватну папку OneDrive, Google Drive чи іншого клієнта. '
+                'ZIP із робочими даними потраплятиме туди лише за вашою командою. '
+                'Це копії, не спільна база. Продовжити?'):
+            return
+        dest=filedialog.askdirectory(parent=self.root,mustexist=True)
+        if not dest:return
+        path=Path(dest).resolve(); root=self.home.resolve()
+        if path==root or root in path.parents or path in root.parents:
+            messagebox.showerror('Strider','Виберіть окрему приватну папку поза каталогом Strider.')
+            return
+        atomic_json(self.home/'config'/'portable-sync.json',{'folder':str(path)})
+        self.status.set('Папка підключена. Дані ще не скопійовано.')
+
+    def portable_export(self, sync=False):
+        if self.busy:return
+        if sync:
+            dest=read_json(self.home/'config'/'portable-sync.json',{}).get('folder','')
+            if not dest or not Path(dest).is_dir():
+                messagebox.showinfo('Strider','Спочатку підключіть наявну приватну папку синхронізації.')
+                return
+        else:
+            dest=filedialog.asksaveasfilename(parent=self.root,title='Зберегти базу та звіти',defaultextension='.zip',
+                initialfile=time.strftime('Strider-%Y%m%d-%H%M%S.zip'),filetypes=[('ZIP архів','*.zip')])
+        if dest:self.submit('portable-export',lambda:export_portable(self.home,dest,sync_folder=sync))
 
     def folder(self, p):
         if os.name == 'nt':
@@ -261,7 +291,7 @@ class Window:
                 if err:
                     self.status.set('Помилка: ' + err[:350])
                     self.info.set('Дані та резервні копії не видалені. Перевірте журнали або налаштування.')
-                    if kind in ('cloud-setup', 'restore-list', 'restore-download', 'restore-adopt'):
+                    if kind in ('portable-export', 'cloud-setup', 'restore-list', 'restore-download', 'restore-adopt'):
                         messagebox.showerror('Strider', 'Операцію не завершено: ' + err[:240])
                 elif kind in ('check', 'startup-check'):
                     commit, giterr, backup = val
@@ -285,6 +315,10 @@ class Window:
                 elif kind == 'backup':
                     self.cloud_status(val)
                     self.status.set('Перевірку резервування завершено')
+                elif kind == 'portable-export':
+                    self.status.set('ZIP скопійовано у папку; хмара не підтверджена' if val['sync_folder'] else 'ZIP збережено')
+                    self.info.set(val['path'])
+                    messagebox.showinfo('Strider', self.status.get()+'\n'+val['path'])
                 elif kind == 'cloud-setup':
                     self.cloud_status(val)
                     self.status.set('R2 підключено. Тест запису та читання пройдено.')

@@ -115,6 +115,14 @@ with tempfile.TemporaryDirectory() as tmp:
             page.locator('#nationalrun').click()
             expect(page.locator('#nationalstatus')).to_contain_text('Запит у черзі')
             expect(page.locator('#nationalrun')).to_be_disabled()
+            page.locator('#freshportal').click()
+            expect(page.locator('#freshstatus')).to_contain_text('ЄДЕССБ: у черзі')
+            expect(page.locator('#freshportal')).to_be_disabled()
+            page.locator('#freshchernihiv').click()
+            expect(page.locator('#freshstatus')).to_contain_text('МУО: у черзі')
+            page.locator('#muoobjects').click()
+            expect(page.locator('#registry')).to_be_visible()
+            assert parse_qs(urlsplit(page.url).fragment)['source']==['chernihiv-muo']
             hold = False
             page.unroute('**/api/registry*')
             page.close()

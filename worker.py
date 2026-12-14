@@ -182,9 +182,10 @@ def main():
   conf=json.loads(Path(a.config).read_text(encoding='utf-8')) if Path(a.config).exists() else {}
   try:registry_tick(c,conf.get("edessb_registry",{}).get("enabled",True))
   except RuntimeError:pass
-  from edessb_details import regional_tick
+  from edessb_details import fresh_tick,regional_tick
   try:
-   with lock('registry:business-contacts'):regional_tick(c)
+   with lock('registry:public-pages'):
+    if not fresh_tick(c):regional_tick(c)
   except (RuntimeError,sqlite3.Error):c.rollback()
   for name,cfg in conf.items():
    if name=="edessb_registry":continue

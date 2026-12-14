@@ -22,6 +22,7 @@ def query(c,p,user):
    clauses.append('('+' OR '.join(parts)+')')
   v=vals('exclude_'+k)
   if v:add(f'({expr} IS NULL OR {expr} NOT IN ('+','.join('?' for i in v)+'))',*v)
+ if vals('feed')==['portal']:add("EXISTS(SELECT 1 FROM documents fd JOIN fresh_documents ff ON ff.source=fd.source AND ff.number=fd.official_id WHERE fd.object_id=o.id)")
  if vals('priority'):add('o.priority=1')
  months=vals('added_month')
  if months:
@@ -196,6 +197,13 @@ class Handler(BaseHTTPRequestHandler):
    if path=='/api/logout' and post:
     token=SimpleCookie(self.headers.get('Cookie',''))['sid'].value;c.execute('DELETE FROM sessions WHERE token=?',(token,));c.commit();return self.send(200,{'ok':True},headers={'Set-Cookie':'sid=; Max-Age=0; Path=/'})
    if path=='/api/me':return self.send(200,dict(u)|{'demo':os.environ.get('STRIDER_DEMO')=='1','today':today()})
+   if path=='/api/fresh':
+    from edessb_details import fresh_request,fresh_status
+    if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})
+    if post:
+     b=self.body()
+     return self.send(202,fresh_request(c,b.get('provider'),b.get('start',''),b.get('end',''),b.get('continue') is True))
+    return self.send(200,{name:fresh_status(c,name) for name in ('portal','chernihiv')})
    if path=='/api/national':
     from worker import national_status
     state=national_status(c)

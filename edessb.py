@@ -236,3 +236,80 @@ def archive(cache, historical=None):
         meta.write_text(json.dumps({'url':url,'size':n,'sha':h.hexdigest()}),encoding='utf-8')
         return dest,h.hexdigest(),period
     finally:tmp.unlink(missing_ok=True)
+
+CHERNIHIV_MUO = 'https://chernigiv-rada.gov.ua/mistobudivna-documentaciya/id-52201'
+CHERNIHIV_MUO_TYPE = 'МУО · не дозвіл'
+
+def parse_chernihiv_muo(html):
+    """Normalize the official municipal table without inventing a permit or point."""
+    from html.parser import HTMLParser
+
+    class Tables(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.tables=[]; self.depth=0; self.row=None; self.cell=None; self.skip=0
+        def handle_starttag(self, tag, attrs):
+            if tag=='table':
+                if not self.depth:self.tables.append([])
+                self.depth+=1
+            if self.depth!=1:return
+            if tag in ('script','style'):self.skip+=1
+            if tag=='tr':self.row=[]
+            if tag in ('td','th') and self.row is not None:
+                self.span=dict(attrs).get('colspan','1'); self.cell=[]
+            if tag=='br' and self.cell is not None:self.cell.append(' ')
+        def handle_data(self, data):
+            if self.depth==1 and self.cell is not None and not self.skip:self.cell.append(data)
+        def handle_endtag(self, tag):
+            if self.depth==1:
+                if tag in ('script','style') and self.skip:self.skip-=1
+                if tag in ('td','th') and self.cell is not None:
+                    self.row.append((self.span,text(''.join(self.cell)))); self.cell=None
+                if tag=='tr' and self.row is not None:
+                    self.tables[-1].append(self.row); self.row=None; self.cell=None
+            if tag=='table' and self.depth:self.depth-=1
+
+    header=('Затвердження містобудівних умов та обмежень', "Замовник об'єкта будівництва",
+            "Назва об'єкта будівництва", "Адреса об'єкта будівництва",
+            'Інформація про внесення змін до містобудівних умов та обмежень',
+            'Підстава для скасування або зупинення дії містобудівних умов та обмежень',
+            'Електронна скан-копія примірника містобудівних умов та обмежень')
+    def norm(v):return v.casefold().replace('’',"'").replace('ʼ',"'")
+    parser=Tables(); parser.feed(html); parser.close()
+    matches=[table[i+1:] for table in parser.tables for i,row in enumerate(table)
+             if row and row[0][0]=='2' and tuple(norm(t) for _,t in row)==tuple(norm(t) for t in header)]
+    if len(matches)!=1:raise ValueError('Не підтверджено єдину таблицю МУО Чернігова')
+    def iso(s):
+        try:return dt.datetime.strptime(s.replace(' ',''),'%d.%m.%Y').date()
+        except ValueError:return None
+    date_pattern=r'\d{1,2}\s*\.\s*\d{1,2}\s*\.\s*20\d{2}'
+    registration=re.compile(rf'(\d{{1,5}}[А-ЯІЇЄҐа-яіїєґ]?)\s*[-–−]\s*[МM]\s*від\s*({date_pattern})',re.I)
+    short_order=re.compile(rf'(?:№\s*)?(\d{{1,7}})\s*від\s*({date_pattern})',re.I)
+    long_order=re.compile(rf'(?:Розпорядження ЧМВА|Рішення виконкому|Рішення ВК)\s*від\s*({date_pattern})\s*№\s*(\d{{1,7}})',re.I)
+    work_types=('Нове будівництво','Реконструкція','Реставрація','Капітальний ремонт','Технічне переоснащення','Будівництво')
+    company=re.compile(r'^(?:ТОВ|ТДВ|ПрАТ|ПАТ|АТ|КП|ПП|ПрВТП|ДП|ЖБК|ОСББ|товариство з обмеженою відповідальністю|приватне підприємство|комунальне підприємство|державне підприємство|акціонерне товариство)\s+\S',re.I)
+    out={}
+    for row in matches[0]:
+        if len(row)!=8 or any(span!='1' for span,_ in row):continue
+        order,reg,applicant,title,address,_,cancellation,_=[v for _,v in row]
+        rm=registration.fullmatch(reg)
+        sm=short_order.fullmatch(order); lm=long_order.fullmatch(order)
+        if not rm or not (sm or lm) or not title or not address:continue
+        issued=iso(rm[2]); order_date=iso(sm[2] if sm else lm[1])
+        if not issued or not order_date:continue
+        number=rm[1].upper()+'-М'
+        key=f"chernihiv-muo:{issued.year}:{order_date.isoformat()}:{sm[1] if sm else lm[2]}:{number}"
+        participants=[]
+        if company.match(applicant) and len(applicant)<=240 and not re.search(r'[;@]|\d{7}|\bФОП\b',applicant,re.I):
+            participants=[{'name':applicant,'entity_type':'company','role':'Замовник за МУО'}]
+        work=next((v for v in work_types if title.casefold().startswith(v.casefold())), '')
+        result={'object_id':key,'document_id':key,'number':f'{number} від {issued:%d.%m.%Y}',
+                'title':title,'address':address,'region':'Чернігівська','locality':'Чернігів',
+                'category':category(title,''),'type':CHERNIHIV_MUO_TYPE,'work_type':work,
+                'state':'Відмітка про скасування або зупинення МУО' if cancellation not in ('','-','—','–')
+                         else 'Опубліковано містобудівні умови; початок робіт не підтверджено',
+                'issued':issued.isoformat(),'url':CHERNIHIV_MUO,'participants':participants}
+        if key in out and out[key]!=result:raise ValueError('Конфлікт записів МУО з однаковим ключем')
+        out[key]=result
+    if not out:raise ValueError('Таблиця МУО не містить підтверджених записів')
+    return list(out.values())
