@@ -2,25 +2,37 @@ name: Strider Windows installer
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths:
+      - 'Strider-v0.3.3-build-source.zip'
       - 'version.json'
 permissions:
-  contents: read
+  contents: write
+concurrency:
+  group: strider-windows
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Verify source is present
+      - name: Verify and unpack initial source
         shell: pwsh
         run: |
-          if (!(Test-Path 'build/build_windows.py')) { throw 'Application source has not been uploaded' }
+          $archive = 'Strider-v0.3.3-build-source.zip'
+          if (!(Test-Path 'build/build_windows.py')) {
+            if (!(Test-Path $archive)) { throw 'Upload the original Strider 0.3.3 source archive to the repository root.' }
+            $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne 'cdc20edb8f7e18d1546b816620e674872e42576c4cddeb7ebc7c57819e7ef66c') { throw 'Source archive checksum mismatch.' }
+            Expand-Archive -LiteralPath $archive -DestinationPath . -Force
+          }
+          if (!(Test-Path 'build/build_windows.py')) { throw 'Application source missing.' }
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           architecture: x64
-      - name: Install compiler dependency on build runner only
+      - name: Install compiler on build runner only
         run: choco install innosetup --yes --no-progress
       - name: Unit tests
         run: python -m unittest test_strider test_launcher test_https test_layout
@@ -35,3 +47,28 @@ jobs:
           name: Strider-Windows-x64
           path: ${{ runner.temp }}/strider-build/output/
           if-no-files-found: error
+      - name: Publish verified release
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content version.json -Raw | ConvertFrom-Json).version
+          if (!(git ls-files --error-unmatch version.json 2>$null)) {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- .
+            git diff --cached --quiet
+            if ($LASTEXITCODE -eq 1) {
+              git commit -m "Publish verified Strider source $version"
+              if ($LASTEXITCODE -ne 0) { throw 'Source commit failed' }
+              git push origin HEAD:main
+              if ($LASTEXITCODE -ne 0) { throw 'Source push failed' }
+            }
+          }
+          $tag = "v$version"
+          $target = git rev-parse HEAD
+          gh release view $tag --repo "${{ github.repository }}" 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'Version already published; increment version.json before rebuilding.' }
+          gh release create $tag --repo "${{ github.repository }}" --target $target --title "Strider $version" --notes "Windows x64 test installer. Unit tests and installation smoke test passed." --prerelease "$env:RUNNER_TEMP/strider-build/output/Strider-Setup.exe" "$env:RUNNER_TEMP/strider-build/output/Strider-Setup.sha256"
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
