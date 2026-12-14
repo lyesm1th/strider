@@ -253,7 +253,12 @@ class Runtime:
         if self.server and self.server.poll() is None: return
         self.stop(); release=release or self.current; token=uuid.uuid4().hex
         try:
-            self.server=self.spawn(['app.py','--port',str(self.port)]+(['--demo'] if demo else []),release,'server.log',{'STRIDER_INSTANCE':token})
+            args=['app.py','--port',str(self.port)]+(['--demo'] if demo else [])
+            team=read_json(self.root/'config'/'team.json',{})
+            if team.get('enabled') and not demo:
+                args+=['--team-ip',str(team['ip']),'--team-port',str(team.get('port',8766)),
+                       '--team-cert',str(team['cert']),'--team-key',str(team['key'])]
+            self.server=self.spawn(args,release,'server.log',{'STRIDER_INSTANCE':token})
             self.ready(token)
             if not demo: self.worker=self.spawn(['worker.py','--config',str(self.root/'config'/'sources.json'),'--backup-dir',str(self.root/'backups'/'daily'),'--no-backup'],release,'worker.log')
         except Exception: self.stop(); raise

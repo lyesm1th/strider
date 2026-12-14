@@ -19,3 +19,12 @@ main{max-width:1800px;margin:0 auto;padding:22px clamp(14px,2.5vw,36px) 36px}h1{
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;scroll-behavior:auto!important}}
 
 [hidden]{display:none!important}
+
+/* Administrative disclosures; native summaries support keyboard and touch. */
+.admin-tools { min-width: 0; }
+.admin-tools > summary { cursor: pointer; padding-block: .65rem; font-weight: 700; }
+.admin-tools > summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.admin-tools > button { margin-block: .35rem; }
+.admin-tools pre, .admin-tools .scroll { max-width: 100%; overflow: auto; }
+.admin-tools input[type=file] { max-width: 100%; }
+@media (max-width: 640px) { .admin .admin-tools { padding-inline: .75rem; } }

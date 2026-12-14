@@ -3,7 +3,7 @@ from edessb import REGIONS
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import urlparse,parse_qs
 from http.cookies import SimpleCookie
-import argparse,traceback,math
+import argparse,traceback,math,core,ssl,threading,ipaddress,time
 ROOT=Path(__file__).resolve().parent
 
 def query(c,p,user):
@@ -47,7 +47,7 @@ def query(c,p,user):
   q=vals('queue')[0]
   if q=='priority':add('o.priority=1')
   if q=='new':add("o.status='Новий'")
-  if q=='mine':add("o.owner=? AND o.status IN ('В роботі','Чекаємо')",user['id'])
+  if q=='mine':add("((o.owner=? AND o.status IN ('В роботі','Чекаємо')) OR EXISTS(SELECT 1 FROM actions a WHERE a.object_id=o.id AND a.assignee=? AND a.closed IS NULL))",user['id'],user['id'])
   if q=='today':add('o.next_action=?',today())
   if q=='late':add('o.next_action<?',today())
   if q=='changes':add('o.owner=? AND o.changed>=?',user['id'],(dt.date.fromisoformat(today())-dt.timedelta(days=7)).isoformat())
@@ -96,7 +96,7 @@ def obj_detail(c,oid):
  o=c.execute('SELECT o.*,u.name owner_name FROM objects o LEFT JOIN users u ON u.id=o.owner WHERE o.id=?',(oid,)).fetchone()
  if not o:raise LookupError('Об’єкт не знайдено')
  out=dict(o);out['category_effective']=o['manual_category'] or o['category']
- for k,sql in {'documents':'SELECT * FROM documents WHERE object_id=?','versions':'SELECT v.*,d.number FROM versions v JOIN documents d ON d.id=v.document_id WHERE d.object_id=? ORDER BY v.received DESC','notes':'SELECT n.*,u.name author_name FROM notes n LEFT JOIN users u ON u.id=n.author WHERE object_id=? ORDER BY n.id DESC','actions':'SELECT * FROM actions WHERE object_id=? ORDER BY id DESC','companies':'SELECT DISTINCT p.name,p.role,co.code,co.id FROM participants p JOIN documents d ON d.id=p.document_id LEFT JOIN companies co ON co.id=p.company_id WHERE d.object_id=?','contacts':'SELECT DISTINCT t.* FROM contacts t JOIN participants p ON p.company_id=t.company_id JOIN documents d ON d.id=p.document_id WHERE d.object_id=?','audit':'SELECT id,at,kind,actor FROM audit WHERE object_id=? ORDER BY id DESC'}.items():out[k]=[dict(r) for r in c.execute(sql,(oid,))]
+ for k,sql in {'documents':'SELECT * FROM documents WHERE object_id=?','versions':'SELECT v.*,d.number FROM versions v JOIN documents d ON d.id=v.document_id WHERE d.object_id=? ORDER BY v.received DESC','notes':'SELECT n.*,u.name author_name FROM notes n LEFT JOIN users u ON u.id=n.author WHERE object_id=? ORDER BY n.id DESC','actions':'SELECT a.*,u.name assignee_name FROM actions a LEFT JOIN users u ON u.id=a.assignee WHERE a.object_id=? ORDER BY a.closed IS NOT NULL,a.due,a.id','companies':'SELECT DISTINCT p.name,p.role,co.code,co.id FROM participants p JOIN documents d ON d.id=p.document_id LEFT JOIN companies co ON co.id=p.company_id WHERE d.object_id=?','contacts':'SELECT DISTINCT t.* FROM contacts t JOIN participants p ON p.company_id=t.company_id JOIN documents d ON d.id=p.document_id WHERE d.object_id=?','audit':'SELECT id,at,kind,actor FROM audit WHERE object_id=? ORDER BY id DESC'}.items():out[k]=[dict(r) for r in c.execute(sql,(oid,))]
  out['note_versions']=[dict(r) for r in c.execute('SELECT v.* FROM note_versions v JOIN notes n ON n.id=v.note_id WHERE n.object_id=? ORDER BY v.id DESC',(oid,))]
  out['contact_jobs']=[dict(r) for r in c.execute('SELECT DISTINCT j.* FROM contact_jobs j JOIN participants p ON p.company_id=j.company_id JOIN documents d ON d.id=p.document_id WHERE d.object_id=?',(oid,))]
  out['company_checks']=[dict(r) for r in c.execute('SELECT DISTINCT j.* FROM company_checks j JOIN participants p ON p.company_id=j.company_id JOIN documents d ON d.id=p.document_id WHERE d.object_id=?',(oid,))]
@@ -106,9 +106,27 @@ def update(c,oid,u,b):
  c.execute('BEGIN IMMEDIATE');o=c.execute('SELECT * FROM objects WHERE id=?',(oid,)).fetchone()
  if not o:raise LookupError('Об’єкт не знайдено')
  if o['merged_into']:raise ValueError('Картку об’єднано; відкрийте об’єкт '+str(o['merged_into']))
- if o['revision']!=b.get('revision'):raise RuntimeError('Картку змінив колега. Оновіть її перед збереженням.')
- if u['role']=='manager' and o['owner'] not in (None,u['id']):raise PermissionError('Картка іншого менеджера')
- fields={};action=b.get('action')
+ fields={};action=b.get('action');nonce=b.get('nonce') if action=='note' else None
+ if nonce is not None:
+  if not isinstance(nonce,str) or not re.fullmatch(r'[0-9a-f]{32}',nonce) or (b.get('source'),b.get('official_id'))!=(o['source'],o['official_id']):
+   raise ValueError('Не збігається ідентифікатор картки або запису')
+  prior=c.execute('SELECT source,official_id FROM team_note_receipts WHERE actor=? AND nonce=?',(u['id'],nonce)).fetchone()
+  if prior:
+   if tuple(prior)!=(o['source'],o['official_id']):raise ValueError('Запис уже належить іншій картці')
+   c.rollback();return obj_detail(c,oid)
+ if nonce is None and o['revision']!=b.get('revision'):raise RuntimeError('Картку змінив колега. Оновіть її перед збереженням.')
+ other_card=u['role']=='manager' and o['owner'] not in (None,u['id'])
+ if other_card and action not in ('note','edit_note','close','reschedule'):raise PermissionError('Картка іншого менеджера')
+ def task():
+  row=c.execute('SELECT * FROM actions WHERE id=? AND object_id=? AND closed IS NULL',(b.get('action_id'),oid)).fetchone()
+  if not row:raise ValueError('Відкриту дію не знайдено')
+  if u['role']=='manager' and (row['assignee'] not in (None,u['id']) or (other_card and row['assignee']!=u['id'])):raise PermissionError('Дія іншого менеджера')
+  return row
+ def schedule(due,title,assignee):
+  due=dt.date.fromisoformat(due).isoformat()
+  assignee=int(assignee)
+  if not c.execute("SELECT 1 FROM users WHERE id=? AND (role='manager' OR id=?) AND id NOT IN (SELECT user_id FROM team_disabled)",(assignee,u['id'])).fetchone():raise ValueError('Оберіть відповідального менеджера')
+  c.execute('INSERT INTO actions(object_id,author,due,title,assignee) VALUES(?,?,?,?,?)',(oid,u['id'],due,title,assignee))
  if action=='priority':
   if not isinstance(b.get('priority'),bool):raise ValueError('Невірний пріоритет')
   fields={'priority':int(b['priority'])}
@@ -117,6 +135,7 @@ def update(c,oid,u,b):
   text=str(b.get('text','')).strip()
   if not text:raise ValueError('Введіть примітку')
   c.execute('INSERT INTO notes(object_id,author,text,created) VALUES(?,?,?,?)',(oid,u['id'],text[:10000],now()))
+  if nonce is not None:c.execute('INSERT INTO team_note_receipts VALUES(?,?,?,?)',(u['id'],nonce,o['source'],o['official_id']))
  elif action=='edit_note':
   n=c.execute('SELECT * FROM notes WHERE id=? AND object_id=?',(b['note_id'],oid)).fetchone();text=str(b.get('text','')).strip()[:10000]
   if not n or not text:raise ValueError('Не знайдено примітку або текст порожній')
@@ -135,19 +154,18 @@ def update(c,oid,u,b):
   if s=='Нецікавий' and not reason:raise ValueError('Вкажіть причину')
   if s=='Чекаємо' and not due:raise ValueError('Вкажіть дату перевірки')
   fields={'status':s,'reason':reason}
-  if due:fields['next_action']=dt.date.fromisoformat(due).isoformat();c.execute('INSERT INTO actions(object_id,author,due) VALUES(?,?,?)',(oid,u['id'],due))
+  if due:schedule(due,'Перевірити стан об’єкта',o['owner'] or u['id'])
  elif action=='schedule':
-  due=dt.date.fromisoformat(b['due']).isoformat();fields={'next_action':due};c.execute('INSERT INTO actions(object_id,author,due) VALUES(?,?,?)',(oid,u['id'],due))
+  title=str(b.get('title','Наступна дія')).strip()
+  if not title or len(title)>200:raise ValueError('Вкажіть назву дії до 200 символів')
+  schedule(b['due'],title,b.get('assignee') or o['owner'] or u['id'])
  elif action=='reschedule':
-  due=dt.date.fromisoformat(b['due']).isoformat();cur=c.execute('UPDATE actions SET due=? WHERE id=? AND object_id=? AND closed IS NULL',(due,b['action_id'],oid))
-  if cur.rowcount!=1:raise ValueError('Дію не знайдено')
-  fields={'next_action':c.execute('SELECT min(due) FROM actions WHERE object_id=? AND closed IS NULL',(oid,)).fetchone()[0]}
+  row=task();due=dt.date.fromisoformat(b['due']).isoformat()
+  c.execute('UPDATE actions SET due=? WHERE id=?',(due,row['id']))
  elif action=='close':
-  result=str(b.get('result','')).strip()
+  row=task();result=str(b.get('result','')).strip()
   if not result:raise ValueError('Вкажіть результат')
-  cur=c.execute('UPDATE actions SET closed=?,result=? WHERE id=? AND object_id=? AND closed IS NULL',(now(),result,b['action_id'],oid))
-  if cur.rowcount!=1:raise ValueError('Дію вже закрито')
-  fields={'next_action':c.execute('SELECT min(due) FROM actions WHERE object_id=? AND closed IS NULL',(oid,)).fetchone()[0]}
+  c.execute('UPDATE actions SET closed=?,result=? WHERE id=?',(now(),result[:10000],row['id']))
  elif action=='stage':
   if b.get('stage') not in STAGES or not str(b.get('note','')).strip():raise ValueError('Вкажіть стадію та підтвердження')
   fields={'stage':b['stage'],'stage_date':dt.date.fromisoformat(b['date']).isoformat(),'stage_note':b['note'],'stage_author':u['id']}
@@ -162,8 +180,190 @@ def update(c,oid,u,b):
  elif action=='archive':fields={'archived':int(bool(b.get('archived')))}
  elif action=='tags':fields={'tags':str(b.get('tags',''))[:1000]}
  else:raise ValueError('Невідома дія')
+ if action in ('schedule','reschedule','close') or (action=='status' and b.get('next_action')):
+  fields['next_action']=c.execute('SELECT min(due) FROM actions WHERE object_id=? AND closed IS NULL',(oid,)).fetchone()[0]
  if fields:c.execute('UPDATE objects SET '+','.join(k+'=?' for k in fields)+' WHERE id=?',(*fields.values(),oid))
  c.execute('UPDATE objects SET revision=revision+1 WHERE id=?',(oid,));audit(c,oid,u['id'],action,{k:o[k] for k in fields},fields if fields else {'action':action});c.commit();return obj_detail(c,oid)
+
+PHOTO_MAX=2*1024**2
+PHOTO_TOTAL=256*1024**2
+PHOTO_COUNT=12
+
+def clean_photo(raw):
+ """Accept bounded grayscale/RGB JPEG, strip APP/COM and trailing data."""
+ if not 4<=len(raw)<=PHOTO_MAX or raw[:2]!=b'\xff\xd8':raise ValueError('Потрібне фото JPEG до 2 МіБ')
+ out=bytearray(raw[:2]);i=2;scan=False;frame=False;saw_scan=False
+ while i<len(raw):
+  if scan:
+   begin=i
+   while True:
+    i=raw.find(b'\xff',i)
+    if i<0:raise ValueError('JPEG обірвано')
+    if i+1<len(raw) and (raw[i+1]==0 or 0xd0<=raw[i+1]<=0xd7):
+     i+=2;continue
+    break
+   out+=raw[begin:i];scan=False
+  if raw[i]!=0xff:raise ValueError('Невірна структура JPEG')
+  while i<len(raw) and raw[i]==0xff:i+=1
+  if i>=len(raw):break
+  k=raw[i];i+=1
+  if k==0xd9 and frame and saw_scan and i==len(raw):return bytes(out)+b'\xff\xd9'
+  if i+2>len(raw):break
+  n=int.from_bytes(raw[i:i+2],'big');end=i+n
+  if n<2 or end>len(raw):break
+  if k in (0xc0,0xc2):
+   if frame or n<8 or raw[i+2]!=8:break
+   h=int.from_bytes(raw[i+3:i+5],'big');w=int.from_bytes(raw[i+5:i+7],'big')
+   if not (1<=w<=4096 and 1<=h<=4096 and w*h<=12_000_000 and raw[i+7] in (1,3) and n==8+3*raw[i+7]):break
+   frame=True
+  elif k==0xda:
+   if not frame or n<6:break
+   scan=True;saw_scan=True
+  elif k not in (0xc4,0xdb,0xdd,0xfe) and not 0xe0<=k<=0xef:break
+  if not (0xe0<=k<=0xef or k==0xfe):out+=bytes((0xff,k))+raw[i:end]
+  i=end
+ raise ValueError('JPEG пошкоджено або роздільність завелика')
+
+def object_media_path():
+ db=core.DB
+ return (db.parent.parent if db.parent.name=='database' else db.parent)/'media.sqlite3'
+
+def object_photos(c,u,oid):
+ o=c.execute('SELECT source,official_id,owner,archived,merged_into FROM objects WHERE id=?',(oid,)).fetchone()
+ if not o or o['merged_into']:raise LookupError('Об’єкт не знайдено')
+ writable=not o['archived'] and (u['role']!='manager' or o['owner'] in (None,u['id']))
+ return (oid,o['source'],o['official_id']),writable
+
+def photo_request(handler,c,u,post,oid,photo_id):
+ from contextlib import closing
+ import base64,binascii
+ if os.environ.get('STRIDER_DEMO')=='1':raise PermissionError('Фото недоступні в деморежимі')
+ key,writable=object_photos(c,u,oid)
+ if getattr(handler.server,'team',False):
+  writable=not c.execute('SELECT archived FROM objects WHERE id=?',(oid,)).fetchone()[0]
+ if post and not writable:raise PermissionError('Немає права змінювати фото цієї картки')
+ image=None
+ if post:
+  n=int(handler.headers.get('Content-Length','0'))
+  if not 0<n<=((PHOTO_MAX+2)//3)*4+150:
+   handler.close_connection=True;raise ValueError('Фото завелике')
+  payload=handler.body();action=payload.get('action')
+  if photo_id is None and action=='upload':
+   try:image=clean_photo(base64.b64decode(payload['image'],validate=True))
+   except (binascii.Error,UnicodeError):raise ValueError('Невірне кодування фото')
+  elif photo_id is None or action!='delete':raise ValueError('Невідома дія')
+ path=object_media_path()
+ if not path.exists() and not post:
+  if photo_id is not None:raise LookupError('Фото не знайдено')
+  return handler.send(200,{'items':[],'writable':writable})
+ with closing(sqlite3.connect(path,timeout=10)) as media:
+  media.row_factory=sqlite3.Row
+  media.execute("PRAGMA secure_delete=ON")
+  media.execute('''CREATE TABLE IF NOT EXISTS photos(
+    id TEXT PRIMARY KEY,oid INTEGER NOT NULL,source TEXT NOT NULL,official_id TEXT NOT NULL,
+    uploader INTEGER NOT NULL,created TEXT NOT NULL,bytes INTEGER NOT NULL,image BLOB NOT NULL)''')
+  media.execute('CREATE INDEX IF NOT EXISTS photos_object ON photos(oid,source,official_id)')
+  where='oid=? AND source=? AND official_id=?'
+  if not post and photo_id is None:
+   items=[dict(r) for r in media.execute('SELECT id,created,bytes,uploader FROM photos WHERE '+where+' ORDER BY created DESC',key)]
+   for row in items:row['can_delete']=writable and (u['role']!='manager' or row['uploader']==u['id']);row.pop('uploader')
+   return handler.send(200,{'items':items,'writable':writable})
+  if image is not None:
+   media.execute('BEGIN IMMEDIATE')
+   if media.execute('SELECT count(*) FROM photos WHERE '+where,key).fetchone()[0]>=PHOTO_COUNT:raise ValueError('До 12 фото на об’єкт')
+   if media.execute('SELECT coalesce(sum(bytes),0) FROM photos').fetchone()[0]+len(image)>PHOTO_TOTAL:raise ValueError('Сховище фото заповнено (256 МіБ)')
+   fid=secrets.token_hex(16)
+   media.execute('INSERT INTO photos VALUES(?,?,?,?,?,?,?,?)',(fid,*key,u['id'],now(),len(image),image));media.commit()
+   return handler.send(201,{'id':fid})
+  if post:
+   media.execute('BEGIN IMMEDIATE')
+   sql='DELETE FROM photos WHERE id=? AND '+where
+   args=(photo_id,*key)
+   if u['role']=='manager':sql+=' AND uploader=?';args+= (u['id'],)
+   if not media.execute(sql,args).rowcount:raise LookupError('Фото не знайдено або немає права видалити')
+   media.commit();return handler.send(200,{'ok':True})
+  r=media.execute('SELECT image FROM photos WHERE id=? AND '+where,(photo_id,*key)).fetchone()
+  if not r:raise LookupError('Фото не знайдено')
+  return handler.send(200,r['image'],'image/jpeg',{'Content-Disposition':f'inline; filename="strider-{photo_id}.jpg"'})
+
+PILOT_REGIONS=('Львівська','Вінницька','Київська')
+
+def team_snapshot(c):
+    row=c.execute("SELECT regions FROM team_settings WHERE id=1").fetchone()
+    return {'regions':json.loads(row['regions']) if row else list(PILOT_REGIONS),
+            'users':[dict(x) for x in c.execute("SELECT id,name,role,EXISTS(SELECT 1 FROM team_disabled WHERE user_id=u.id) disabled FROM users u ORDER BY role,name")],
+            'manager_limit':5}
+
+def team_change(c,u,b):
+    action=b.get('action')
+    if action=='regions':
+        v=b.get('regions')
+        if not isinstance(v,list) or len(v)!=3 or any(not isinstance(a,str) or a not in REGIONS for a in v) or len(set(v))!=3:
+            raise ValueError('Виберіть рівно три різні області')
+        c.execute('INSERT OR REPLACE INTO team_settings(id,regions) VALUES(1,?)',(json.dumps(v,ensure_ascii=False),))
+    elif action in ('create','reset','disable','enable'):
+        c.execute('BEGIN IMMEDIATE')
+        if action in ('create','enable'):
+            n=c.execute("SELECT count(*) FROM users WHERE role='manager' AND id NOT IN (SELECT user_id FROM team_disabled)").fetchone()[0]
+            if n>=5:raise ValueError('У пілоті вже є 5 активних менеджерів')
+        if action=='create':
+            name=str(b.get('name','')).strip()
+            if not re.fullmatch(r'[\w.\-]{3,48}',name):raise ValueError('Логін: 3–48 літер, цифр, крапок, дефісів або підкреслень')
+        else:
+            target=c.execute("SELECT id FROM users WHERE role='manager' AND id=?",(int(b['id']),)).fetchone()
+            if not target:raise LookupError('Менеджера не знайдено')
+        if action in ('create','reset'):
+            pw=b.get('password')
+            if not isinstance(pw,str) or not 12<=len(pw)<=128:raise ValueError('Пароль має містити 12–128 символів')
+            encrypted=password(pw)
+            if action=='create':c.execute("INSERT INTO users(name,password,role) VALUES(?,?,'manager')",(name,encrypted))
+            else:
+                c.execute('UPDATE users SET password=? WHERE id=?',(encrypted,target['id']))
+                c.execute('DELETE FROM sessions WHERE user_id=?',(target['id'],))
+        elif action=='disable':
+            c.execute('INSERT OR IGNORE INTO team_disabled(user_id) VALUES(?)',(target['id'],))
+            c.execute('DELETE FROM sessions WHERE user_id=?',(target['id'],))
+        elif action=='enable':
+            c.execute('DELETE FROM team_disabled WHERE user_id=?',(target['id'],))
+    else:raise ValueError('Невідома команда')
+    c.commit()
+    return team_snapshot(c)
+
+def pilot_address_allowed(ip):
+    return any(ip in ipaddress.IPv4Network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','100.64.0.0/10'))
+
+class TeamServer(ThreadingHTTPServer):
+    def __init__(self, address, cert, key):
+        ip=ipaddress.IPv4Address(address[0])
+        if not pilot_address_allowed(ip):
+            raise ValueError('Пілот потребує приватної IPv4-адреси LAN/VPN')
+        self.context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.minimum_version=ssl.TLSVersion.TLSv1_2
+        self.context.load_cert_chain(cert,key)
+        self.team=True
+        self.host=f'{ip}:{address[1]}'
+        self.failures={}
+        self.failure_lock=threading.Lock()
+        super().__init__(address,Handler)
+        self.host=f'{ip}:{self.server_address[1]}'
+    def get_request(self):
+        sock,peer=super().get_request()
+        sock.settimeout(15)
+        return sock,peer
+    def process_request_thread(self,sock,peer):
+        try:sock=self.context.wrap_socket(sock,server_side=True)
+        except (OSError,ssl.SSLError):
+            self.shutdown_request(sock);return
+        super().process_request_thread(sock,peer)
+    def allow_login(self,ip):
+        now=time.monotonic()
+        with self.failure_lock:
+            self.failures={k:(since,n) for k,(since,n) in self.failures.items() if now-since<300}
+            since,n=self.failures.get(ip,(now,0))
+            if n>=25:return False
+            if len(self.failures)>=2048 and ip not in self.failures:return False
+            self.failures[ip]=(since,n+1)
+            return True
 
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
@@ -176,10 +376,13 @@ class Handler(BaseHTTPRequestHandler):
   if n>140*1024**2:raise ValueError('Запит завеликий')
   return json.loads(self.rfile.read(n))
  def user(self,c):
-  ck=SimpleCookie(self.headers.get('Cookie',''));token=ck.get('sid');return c.execute('SELECT u.id,u.name,u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE token=? AND expires>?',(token.value,now())).fetchone() if token else None
+  ck=SimpleCookie(self.headers.get('Cookie',''));token=ck.get('sid');return c.execute('SELECT u.id,u.name,u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE token=? AND expires>? AND u.id NOT IN (SELECT user_id FROM team_disabled)',(token.value,now())).fetchone() if token else None
  def do_GET(self):self.handle_request(False)
  def do_POST(self):self.handle_request(True)
  def handle_request(self,post):
+  team=getattr(self.server,'team',False)
+  if team and self.headers.get('Host')!=self.server.host:return self.send(400,{'error':'Неправильна адреса пілоту'})
+  pinned_origin=('https://' if team else 'http://')+str(self.headers.get('Host',''))
   c=connect();p=urlparse(self.path);path=p.path;qs=parse_qs(p.query)
   try:
    if not post and path=='/healthz':return self.send(200,{'status':'ok','instance':os.environ.get('STRIDER_INSTANCE','standalone')})
@@ -187,16 +390,24 @@ class Handler(BaseHTTPRequestHandler):
    if not post and path in static:
     f,mime=static[path];return self.send(200,(ROOT/'static'/f).read_bytes(),mime)
    if post and self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Потрібен JSON')
-   if post and self.headers.get('Origin') and urlparse(self.headers['Origin']).netloc!=self.headers.get('Host'):raise PermissionError('Недозволене джерело запиту')
+   if post and self.headers.get('Origin') and self.headers['Origin']!=pinned_origin:raise PermissionError('Недозволене джерело запиту')
    if path=='/api/login' and post:
-    b=self.body();u=c.execute('SELECT * FROM users WHERE name=?',(b.get('name'),)).fetchone()
+    if team and not self.server.allow_login(self.client_address[0]):return self.send(429,{'error':'Забагато входів. Зачекайте 5 хвилин.'})
+    b=self.body();u=c.execute('SELECT * FROM users WHERE name=? AND id NOT IN (SELECT user_id FROM team_disabled)',(b.get('name'),)).fetchone()
     if not u or not check_password(str(b.get('password','')),u['password']):return self.send(401,{'error':'Неправильний логін або пароль'})
-    token=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(token,u['id'],(dt.datetime.now(dt.timezone.utc)+dt.timedelta(hours=12)).isoformat()));c.commit();return self.send(200,{'ok':True},headers={'Set-Cookie':f'sid={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200'})
+    token=secrets.token_urlsafe(32);c.execute('INSERT INTO sessions VALUES(?,?,?)',(token,u['id'],(dt.datetime.now(dt.timezone.utc)+dt.timedelta(hours=12)).isoformat()));c.commit();return self.send(200,{'ok':True},headers={'Set-Cookie':f'sid={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200'+('; Secure' if team else '')})
    u=self.user(c)
    if not u:return self.send(401,{'error':'Увійдіть у систему'})
    if path=='/api/logout' and post:
     token=SimpleCookie(self.headers.get('Cookie',''))['sid'].value;c.execute('DELETE FROM sessions WHERE token=?',(token,));c.commit();return self.send(200,{'ok':True},headers={'Set-Cookie':'sid=; Max-Age=0; Path=/'})
-   if path=='/api/me':return self.send(200,dict(u)|{'demo':os.environ.get('STRIDER_DEMO')=='1','today':today()})
+   if path=='/api/my-actions' and not post:
+    rows=c.execute("""SELECT a.id,a.object_id,a.title,a.due,o.title object_title,o.region
+                     FROM actions a JOIN objects o ON o.id=a.object_id
+                     WHERE a.closed IS NULL AND a.assignee=? AND o.merged_into IS NULL AND o.archived=0
+                     ORDER BY a.due,a.id LIMIT 101""",(u['id'],)).fetchall()
+    return self.send(200,{'today':today(),'items':[dict(x) for x in rows[:100]],'more':len(rows)>100})
+   if path=='/api/team-scope' and not post:return self.send(200,{'regions':team_snapshot(c)['regions']})
+   if path=='/api/me':return self.send(200,dict(u)|{'demo':os.environ.get('STRIDER_DEMO')=='1','today':today(),'team':team,'workspace':c.execute('SELECT uuid FROM team_identity WHERE id=1').fetchone()[0]})
    if path in ('/api/sweep-issues','/api/sweep-issues.csv'):
     from edessb_details import sweep_issue_list,sweep_issue_action
     if os.environ.get('STRIDER_DEMO')=='1':
@@ -291,12 +502,12 @@ class Handler(BaseHTTPRequestHandler):
      f=io.StringIO();w=csv.writer(f);w.writerow(['ID','Назва','Адреса','Регіон','Опрацювання','Стадія','Дата дозволу','Наступна дія']);
      for r in c.execute(sel+base+' ORDER BY '+order,a):w.writerow([(' '+str(r[k]) if str(r[k] or '').startswith(('=','+','-','@')) else r[k]) for k in ('id','title','address','region','status','stage','issued','next_action')])
      return self.send(200,'\ufeff'+f.getvalue(),'text/csv; charset=utf-8',{'Content-Disposition':'attachment; filename=strider.csv'})
-    total=c.execute('SELECT count(*)'+base,a).fetchone()[0];missing=c.execute('SELECT count(*)'+base+' AND ('+LAT+' IS NULL OR '+LON+' IS NULL)',a).fetchone()[0]
+    total,missing=c.execute('SELECT count(*),count(*) FILTER (WHERE '+LAT+' IS NULL OR '+LON+' IS NULL)'+base,a).fetchone()
     page=max(1,int(qs.get('page',['1'])[0]))
     items=[dict(r) for r in c.execute(sel+base+' ORDER BY '+order+' LIMIT 30 OFFSET ?',(*a,(page-1)*30))]
     return self.send(200,{'items':items,'total':total,'missing':missing,'page':page,'months':[r[0] for r in c.execute('SELECT DISTINCT added_month FROM objects WHERE added_month IS NOT NULL ORDER BY added_month DESC')]})
    if path=='/api/options':
-    out={k:[r[0] for r in c.execute(f'SELECT DISTINCT {k} FROM objects WHERE {k} IS NOT NULL ORDER BY {k}')] for k in ('region','locality','category','work_type','consequence','source')};out['category']=sorted(set(out['category']+[r[0] for r in c.execute("SELECT value FROM dictionaries WHERE kind='category'")]));out['type']=[r[0] for r in c.execute('SELECT DISTINCT type FROM documents WHERE type IS NOT NULL ORDER BY type')];out['state']=[r[0] for r in c.execute('SELECT DISTINCT state FROM documents WHERE state IS NOT NULL ORDER BY state')];out['users']=[dict(r) for r in c.execute('SELECT id,name FROM users')];out['region']=sorted(set(out['region'])|set(REGIONS));out['registryRegions']=REGIONS;out['added_month']=[r[0] for r in c.execute('SELECT DISTINCT added_month FROM objects WHERE added_month IS NOT NULL ORDER BY added_month DESC')];out['stage']=STAGES;out['status']=STATES;return self.send(200,out)
+    out={k:[r[0] for r in c.execute(f'SELECT DISTINCT {k} FROM objects WHERE {k} IS NOT NULL ORDER BY {k}')] for k in ('region','locality','category','work_type','consequence','source')};out['category']=sorted(set(out['category']+[r[0] for r in c.execute("SELECT value FROM dictionaries WHERE kind='category'")]));out['type']=[r[0] for r in c.execute('SELECT DISTINCT type FROM documents WHERE type IS NOT NULL ORDER BY type')];out['state']=[r[0] for r in c.execute('SELECT DISTINCT state FROM documents WHERE state IS NOT NULL ORDER BY state')];out['users']=[dict(r) for r in c.execute('SELECT id,name,role FROM users WHERE id NOT IN (SELECT user_id FROM team_disabled)')];out['region']=sorted(set(out['region'])|set(REGIONS));out['registryRegions']=REGIONS;out['added_month']=[r[0] for r in c.execute('SELECT DISTINCT added_month FROM objects WHERE added_month IS NOT NULL ORDER BY added_month DESC')];out['stage']=STAGES;out['status']=STATES;return self.send(200,out)
    if path.startswith('/api/permit-card/'):
     ident=int(path.rsplit('/',1)[1])
     d=c.execute("SELECT * FROM documents WHERE id=? AND source='edessb'",(ident,)).fetchone()
@@ -312,6 +523,13 @@ class Handler(BaseHTTPRequestHandler):
     t=now()
     c.execute('INSERT OR REPLACE INTO public_permit_cards VALUES(?,?,?)',(ident,t,json.dumps(x,ensure_ascii=False)));c.commit()
     return self.send(200,x|{'checked':t})
+   photo_path=re.fullmatch(r'/api/object-photos/([1-9][0-9]{0,17})(?:/([a-f0-9]{32}))?',path)
+   if photo_path:
+    return photo_request(self,c,u,post,int(photo_path[1]),photo_path[2])
+   if re.fullmatch(r'/api/object-revision/[1-9][0-9]{0,18}',path) and not post:
+    row=c.execute('SELECT revision,merged_into FROM objects WHERE id=?',(int(path.rsplit('/',1)[1]),)).fetchone()
+    if not row:raise LookupError('Об’єкт не знайдено')
+    return self.send(200,dict(row))
    if path.startswith('/api/object/'):
     oid=int(path.rsplit('/',1)[1]);return self.send(200,update(c,oid,u,self.body()) if post else obj_detail(c,oid))
    if path=='/api/filters':
@@ -320,6 +538,7 @@ class Handler(BaseHTTPRequestHandler):
     return self.send(200,[dict(r) for r in c.execute('SELECT * FROM filters WHERE user_id=?',(u['id'],))])
    if path.startswith('/api/admin/'):
     if u['role']!='admin':raise PermissionError('Потрібні права адміністратора')
+    if path=='/api/admin/team':return self.send(200,team_change(c,u,self.body()) if post else team_snapshot(c))
     if path=='/api/admin/sources':return self.send(200,[dict(r) for r in c.execute('SELECT * FROM sources ORDER BY name')])
     if path=='/api/admin/quarantine':return self.send(200,[dict(r) for r in c.execute('SELECT * FROM quarantine ORDER BY id DESC LIMIT 100')])
     if path=='/api/admin/contact-jobs':return self.send(200,[dict(r) for r in c.execute('SELECT j.*,co.name,co.code FROM contact_jobs j JOIN companies co ON co.id=j.company_id ORDER BY j.requested DESC')])
@@ -377,7 +596,7 @@ class Handler(BaseHTTPRequestHandler):
   finally:c.close()
 
 def main():
- parser=argparse.ArgumentParser();parser.add_argument('--port',type=int,default=8765);parser.add_argument('--demo',action='store_true');parser.add_argument('--init-user',nargs=2,metavar=('NAME','ROLE'));a=parser.parse_args()
+ parser=argparse.ArgumentParser();parser.add_argument('--port',type=int,default=8765);parser.add_argument('--demo',action='store_true');parser.add_argument('--init-user',nargs=2,metavar=('NAME','ROLE'));parser.add_argument('--team-ip');parser.add_argument('--team-port',type=int,default=8766);parser.add_argument('--team-cert');parser.add_argument('--team-key');a=parser.parse_args()
  if a.demo:os.environ['STRIDER_DEMO']='1';core.DB=Path(os.environ.get('STRIDER_DEMO_DB','data/demo.sqlite3'));os.environ['STRIDER_DB']=str(core.DB)
  c=connect();init(c)
  if a.init_user:
@@ -390,7 +609,14 @@ def main():
  if a.demo:
   from demo import seed
   seed(c)
- c.close();print(f'Strider: http://127.0.0.1:{a.port}',flush=True);ThreadingHTTPServer(('127.0.0.1',a.port),Handler).serve_forever()
+ c.close()
+ local=ThreadingHTTPServer(('127.0.0.1',a.port),Handler)
+ if any((a.team_ip,a.team_cert,a.team_key)):
+  if a.demo or not all((a.team_ip,a.team_cert,a.team_key)):parser.error('Для командного режиму потрібні IP, сертифікат і ключ; деморежим лише локальний')
+  team=TeamServer((a.team_ip,a.team_port),a.team_cert,a.team_key)
+  threading.Thread(target=team.serve_forever,daemon=True).start()
+  print(f'Strider Pilot (LAN/VPN only): https://{team.host}/',flush=True)
+ print(f'Strider: http://127.0.0.1:{a.port}',flush=True);local.serve_forever()
 if __name__=='__main__':
  import core
  main()

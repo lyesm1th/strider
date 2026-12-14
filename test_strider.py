@@ -15,9 +15,33 @@ class Tests(unittest.TestCase):
  def test_partial_failure(self):
   ingest(self.c,'s',[self.r]);self.assertEqual(ingest(self.c,'s',[{}])['status'],'partial');self.assertEqual(self.counts(),(1,1,1));self.assertRaises(RuntimeError,ingest,self.c,'s',[self.r|{'document_id':'d2'}],fail=True);self.assertEqual(self.counts(),(1,1,1));ingest(self.c,'s',[self.r|{'document_id':'d2'}]);self.assertEqual(self.counts(),(1,2,2));self.assertEqual(self.c.execute("SELECT count(*) FROM imports WHERE status='failed'").fetchone()[0],1)
  def test_concurrency_backup(self):
-  ingest(self.c,'s',[self.r]);update(self.c,1,self.u,{'revision':0,'action':'take'});self.assertRaises(RuntimeError,update,self.c,1,self.u,{'revision':0,'action':'note','text':'old'});self.c.rollback();self.assertRaises(PermissionError,update,self.c,1,{'id':2,'role':'manager'},{'revision':1,'action':'note','text':'other'});self.c.rollback();update(self.c,1,self.u,{'revision':1,'action':'note','text':'test'});update(self.c,1,self.u,{'revision':2,'action':'schedule','due':'2027-01-01'});dest=Path(self.tmp.name)/'backup.sqlite';backup(self.c,dest);b=connect(dest)
+  ingest(self.c,'s',[self.r]);update(self.c,1,self.u,{'revision':0,'action':'take'});self.assertRaises(RuntimeError,update,self.c,1,self.u,{'revision':0,'action':'note','text':'old'});self.c.rollback();self.assertRaises(PermissionError,update,self.c,1,{'id':2,'role':'manager'},{'revision':1,'action':'status','status':'Опрацьований'});self.c.rollback();update(self.c,1,self.u,{'revision':1,'action':'note','text':'test'});update(self.c,1,self.u,{'revision':2,'action':'schedule','due':'2027-01-01'});dest=Path(self.tmp.name)/'backup.sqlite';backup(self.c,dest);b=connect(dest)
   for t in ('objects','documents','versions','notes','actions'):self.assertEqual([tuple(r) for r in self.c.execute('SELECT * FROM '+t)],[tuple(r) for r in b.execute('SELECT * FROM '+t)])
   self.assertEqual(b.execute('PRAGMA integrity_check').fetchone()[0],'ok');b.close()
+ def test_personal_tasks_and_collaboration(self):
+  ingest(self.c,'s',[self.r]);other={'id':2,'role':'manager'}
+  def change(u,action,**fields):
+   rev=self.c.execute('SELECT revision FROM objects WHERE id=1').fetchone()[0]
+   try:return update(self.c,1,u,dict(revision=rev,action=action,**fields))
+   except Exception:self.c.rollback();raise
+  change(self.u,'take')
+  note=change(other,'note',text='Comment')['notes'][0]
+  with self.assertRaises(PermissionError):change(self.u,'edit_note',note_id=note['id'],text='No')
+  change(other,'edit_note',note_id=note['id'],text='Updated comment')
+  with self.assertRaises(PermissionError):change(other,'status',status='Опрацьований')
+  first=change(self.u,'schedule',title='Огляд',due='2027-01-01',assignee=2)['actions'][0]
+  info=change(self.u,'schedule',title='Дзвінок',due='2027-01-03')
+  self.assertEqual(info['next_action'],'2027-01-01')
+  self.assertEqual(info['actions'][0]['assignee_name'],'other')
+  base,a,_,_=query(self.c,{'queue':['mine']},other)
+  self.assertEqual(self.c.execute('SELECT count(*)'+base,a).fetchone()[0],1)
+  with self.assertRaises(PermissionError):change(self.u,'close',action_id=first['id'],result='No')
+  with self.assertRaises(PermissionError):change(other,'close',action_id=info['actions'][1]['id'],result='No')
+  info=change(other,'close',action_id=first['id'],result='Огляд виконано')
+  self.assertEqual(info['next_action'],'2027-01-03')
+  self.assertEqual(info['actions'][1]['result'],'Огляд виконано')
+  base,a,_,_=query(self.c,{'queue':['mine']},other)
+  self.assertEqual(self.c.execute('SELECT count(*)'+base,a).fetchone()[0],0)
  def test_filters(self):
   ingest(self.c,'s',[self.r,self.r|{'document_id':'d2','object_id':'o2','title':'Інше'}]);update(self.c,1,self.u,{'revision':0,'action':'status','status':'Нецікавий','reason':'test'});base,a,sel,order=query(self.c,{},self.u);self.assertEqual(self.c.execute('SELECT count(*)'+base,a).fetchone()[0],1);base,a,sel,order=query(self.c,{'status':['Нецікавий']},self.u);self.assertEqual(self.c.execute('SELECT count(*)'+base,a).fetchone()[0],1)
  def test_merge_and_undo(self):

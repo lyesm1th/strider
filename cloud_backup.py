@@ -49,6 +49,7 @@ def read_json(path, default=None):
 def verify(path):
     uri = Path(path).resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True, timeout=30)) as c:
+        c.execute('PRAGMA trusted_schema=OFF')
         if c.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
             raise ValueError('Перевірка цілісності SQLite не пройшла')
 
@@ -413,6 +414,11 @@ def export_portable(root, destination, *, sync_folder=False):
     wal=Path(str(db)+'-wal')
     try:db_size+=wal.stat().st_size
     except FileNotFoundError:pass
+    media=root/'data'/'media.sqlite3'
+    if media.is_file():
+        db_size+=media.stat().st_size
+        media_wal=Path(str(media)+'-wal')
+        if media_wal.is_file():db_size+=media_wal.stat().st_size
     # Conservative preflight; avoid creating a half-written transfer during low disk.
     if shutil.disk_usage(stage).free < 2*db_size:
         raise OSError('Замало місця для перевіреної SQLite-копії')
@@ -436,6 +442,14 @@ def export_portable(root, destination, *, sync_folder=False):
             copy.execute('VACUUM')
         verify(snapshot_path)
         members=[('data/database/real.sqlite3',snapshot_path)]
+        if media.is_file():
+            media_copy=Path(td)/'media.sqlite3'
+            with closing(sqlite3.connect(media.resolve().as_uri()+'?mode=ro',uri=True,timeout=30)) as src, \
+                 closing(sqlite3.connect(media_copy,timeout=30)) as out:
+                src.backup(out,pages=128,sleep=.05,progress=progress)
+                out.execute('PRAGMA journal_mode=DELETE')
+            verify(media_copy)
+            members.append(('data/media.sqlite3',media_copy))
         for name in reports:
             if not re.fullmatch(r'strider-ukraine-\d{4}-\d{2}-\d+\.jsonl\.gz',name):
                 raise ValueError('Невірне ім’я файлу звіту')
@@ -452,7 +466,7 @@ def export_portable(root, destination, *, sync_folder=False):
             with zipfile.ZipFile(tmp,'x',allowZip64=True) as z:
                 for name,path in members:
                     info=zipfile.ZipInfo(name)
-                    info.compress_type=zipfile.ZIP_STORED if name.endswith('.gz') else zipfile.ZIP_DEFLATED
+                    info.compress_type=zipfile.ZIP_STORED if name.endswith('.gz') or name=='data/media.sqlite3' else zipfile.ZIP_DEFLATED
                     h=hashlib.sha256()
                     size=0
                     with path.open('rb') as f,z.open(info,'w',force_zip64=True) as out:
@@ -477,3 +491,68 @@ def export_portable(root, destination, *, sync_folder=False):
             return {'path':str(dest),'reports':len(reports),'bytes':dest.stat().st_size,'sync_folder':sync_folder}
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def restore_portable_profile(archive, destination):
+    """Verify a password-free portable bundle and restore only into a new profile."""
+    import tempfile
+    import zipfile
+    target=Path(destination).resolve()
+    if target.exists() or not target.parent.is_dir():
+        raise ValueError('Ціль має бути новим профілем у наявній папці')
+    main='data/database/real.sqlite3'
+    media='data/media.sqlite3'
+    def allowed(n):
+        return n in (main,media) or re.fullmatch(r'reports/strider-ukraine-\d{4}-\d{2}-\d+\.jsonl\.gz',n)
+    with zipfile.ZipFile(archive) as z:
+        files=z.infolist(); by={f.filename:f for f in files}
+        if len(by)!=len(files) or len(by)>5000 or not {'manifest.json',main}<=set(by):
+            raise ValueError('ZIP не є однозначною переносною копією Strider')
+        if by['manifest.json'].file_size>1024*1024 or any(n not in ('manifest.json','RESTORE.txt') and not allowed(n) for n in by):
+            raise ValueError('ZIP містить непередбачені файли')
+        manifest=json.loads(z.read('manifest.json'))
+        if not isinstance(manifest,dict) or manifest.get('schema')!='strider/portable-v1' or manifest.get('accounts')!='passwords_removed' or not isinstance(manifest.get('files'),list):
+            raise ValueError('Непідтримувана версія резервної копії')
+        members={}
+        for row in manifest['files']:
+            if not isinstance(row,dict) or not isinstance(row.get('path'),str) or not allowed(row['path']) or row['path'] in members:
+                raise ValueError('Невірний маніфест копії')
+            members[row['path']]=row
+        if set(members)!=set(by)-{'manifest.json','RESTORE.txt'} or any(by[n].file_size!=row.get('bytes') or not isinstance(row.get('sha256'),str) or not re.fullmatch(r'[0-9a-f]{64}',row['sha256']) for n,row in members.items()):
+            raise ValueError('Маніфест не відповідає ZIP')
+        size=sum(by[n].file_size for n in members)
+        if size>32*1024**3 or shutil.disk_usage(target.parent).free<size+64*1024**2:
+            raise OSError('Копія завелика або замало місця для перевіреного відновлення')
+        stage=Path(tempfile.mkdtemp(prefix='.strider-restore-',dir=target.parent))
+        try:
+            for name,row in members.items():
+                dest=stage/name;dest.parent.mkdir(parents=True,exist_ok=True)
+                h=hashlib.sha256();count=0
+                with z.open(by[name]) as source,dest.open('xb') as out:
+                    for chunk in iter(lambda:source.read(1024**2),b''):
+                        count+=len(chunk)
+                        if count>row['bytes']:raise ValueError('Розмір файлу не відповідає маніфесту')
+                        h.update(chunk);out.write(chunk)
+                if count!=row['bytes'] or h.hexdigest()!=row['sha256']:
+                    raise ValueError(f"Файл пошкоджений: {name}")
+            verify(stage/main)
+            with closing(sqlite3.connect((stage/main).as_uri()+'?mode=ro',uri=True)) as c:
+                c.execute('PRAGMA trusted_schema=OFF')
+                names={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {'users','objects','notes','documents','sessions'}<=names or c.execute("SELECT 1 FROM users WHERE coalesce(password,'')!='' LIMIT 1").fetchone() or c.execute('SELECT 1 FROM sessions LIMIT 1').fetchone():
+                    raise ValueError('Копія не пройшла перевірку бази та вилучення паролів')
+                if 'national_reports' in names:
+                    if {'reports/'+r[0] for r in c.execute('SELECT filename FROM national_reports')}!={n for n in members if n.startswith('reports/')}:
+                        raise ValueError('Перелік звітів не відповідає базі')
+            # The independent profile is not a continuation of the original browser workspace.
+            with closing(sqlite3.connect(stage/main)) as c:
+                c.execute('PRAGMA trusted_schema=OFF')
+                if 'team_identity' in names:
+                    c.execute('UPDATE team_identity SET uuid=? WHERE id=1',(uuid.uuid4().hex,))
+                c.commit()
+            if media in members:verify(stage/media)
+            if target.exists():raise FileExistsError('Профіль уже існує')
+            os.rename(stage,target)
+        finally:
+            shutil.rmtree(stage,ignore_errors=True)
+    return {'path':str(target),'bytes':size,'media':media in members}

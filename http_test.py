@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as td:
   assert manager('/api/map?viewport=44,22,53,41')['mapped']==1
   assert isinstance(manager('/land.json'),list)
   o=manager('/api/object/1');assert o['companies'][0]['code']=='12345678';assert manager('/api/object/2')['companies'][0]['code'] is None
-  o=manager('/api/object/1',{'revision':o['revision'],'action':'take'});other('/api/object/1',{'revision':o['revision'],'action':'note','text':'не дозволено'},403);o=manager('/api/object/1',{'revision':o['revision'],'action':'note','text':'Наскрізна перевірка'});o=manager('/api/object/1',{'revision':o['revision'],'action':'schedule','due':today()});manager('/api/object/1',{'revision':0,'action':'note','text':'старе'},409)
+  o=manager('/api/object/1',{'revision':o['revision'],'action':'take'});other('/api/object/1',{'revision':o['revision'],'action':'status','status':'Опрацьований'},403);o=other('/api/object/1',{'revision':o['revision'],'action':'note','text':'Примітка колеги'});o=manager('/api/object/1',{'revision':o['revision'],'action':'note','text':'Наскрізна перевірка'});o=manager('/api/object/1',{'revision':o['revision'],'action':'schedule','due':today()});manager('/api/object/1',{'revision':0,'action':'note','text':'старе'},409)
   assert manager('/api/objects?queue=today')['total']==1;assert manager('/api/objects?no_coords=1')['total']==1;assert manager('/api/objects?no_contact=1')['total']==2;assert manager('/api/objects?unknown_date=1')['total']==1
   f=manager('/api/export?no_coords=1',raw=True).decode('utf-8-sig');assert 'Склад Б' in f and 'Склад A' not in f
   manager('/api/filters',{'name':'Без точки','query':'no_coords=1'});assert manager('/api/filters')[0]['query']=='no_coords=1'

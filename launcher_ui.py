@@ -13,8 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import ttk, messagebox, simpledialog, filedialog
 
-from launcher_engine import Runtime, singleton, DEFAULT_ROOT, read_json, atomic_json, console_python
-from cloud_backup import run_once, test_connection, list_backups, download, validated_endpoint, error_label, export_portable
+from launcher_engine import Runtime, singleton, DEFAULT_ROOT, read_json, atomic_json, console_python, install
+from cloud_backup import run_once, test_connection, list_backups, download, validated_endpoint, error_label, export_portable, restore_portable_profile
 
 
 class GlassButton:
@@ -209,12 +209,61 @@ class Window:
         menu.add_command(label='Експорт бази та звітів у ZIP…',command=self.portable_export)
         menu.add_command(label='Підключити приватну папку синхронізації…',command=self.choose_sync_folder)
         menu.add_command(label='Зберегти ZIP у підключену папку',command=lambda:self.portable_export(True))
+        menu.add_command(label='Відкрити ZIP резервної копії окремо…',command=self.portable_restore)
+        menu.add_command(label='Командний режим LAN/VPN…',command=self.configure_team)
         menu.add_command(label='Відновити з хмари',command=self.restore)
         menu.add_command(label='Створити адміністратора',command=self.admin)
         menu.add_command(label='Автоперевірка при запуску: '+('увімкнено' if self.auto_check.get() else 'вимкнено'),command=self.toggle_startup)
         menu.add_separator();menu.add_command(label='Завершити роботу',command=self.close)
         try:menu.tk_popup(self.root.winfo_rootx()+342,self.root.winfo_rooty()+500)
         finally:menu.grab_release()
+
+    def configure_team(self):
+        import ipaddress
+        import ssl
+        file=self.home/'config'/'team.json'
+        cfg=read_json(file,{})
+        if cfg.get('enabled'):
+            if not messagebox.askyesno('Командний режим',f"Пілот увімкнений: https://{cfg['ip']}:{cfg.get('port',8766)}/\nВимкнути після перезапуску Strider?"):return
+            cfg['enabled']=False;atomic_json(file,cfg)
+            self.status.set('Командний режим вимкнеться після перезапуску.');return
+        if not messagebox.askyesno('Командний режим','Підключення тільки з приватної LAN або вже дозволеної VPN. Не відкривайте порт в інтернет. Переконайтесь, що п’ять ПК довіряють сертифікату, який містить IP вузла. Налаштувати?'):return
+        ip=simpledialog.askstring('Командний режим','Приватна IPv4-адреса цього ПК:',parent=self.root)
+        if not ip:return
+        try:
+            host=ipaddress.IPv4Address(ip.strip())
+            if not any(host in ipaddress.IPv4Network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','100.64.0.0/10')):raise ValueError()
+        except ValueError:
+            messagebox.showerror('Командний режим','Потрібна адреса приватної мережі.');return
+        port=simpledialog.askinteger('Командний режим','HTTPS-порт:',initialvalue=8766,minvalue=1024,maxvalue=65535,parent=self.root)
+        if port is None:return
+        cert=filedialog.askopenfilename(parent=self.root,title='Виберіть PEM-сертифікат і ланцюжок')
+        if not cert:return
+        key=filedialog.askopenfilename(parent=self.root,title='Виберіть приватний PEM-ключ (не пересилайте його менеджерам)')
+        if not key:return
+        try:ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert,key,password='')
+        except (OSError,ssl.SSLError):
+            messagebox.showerror('Командний режим','Не вдалося прочитати сертифікат і незашифрований ключ.');return
+        atomic_json(file,{'enabled':True,'ip':str(host),'port':port,'cert':cert,'key':key})
+        self.status.set(f'Після перезапуску адреса пілоту: https://{host}:{port}/')
+
+    def portable_restore(self):
+        archive=filedialog.askopenfilename(parent=self.root,title='Виберіть довірену резервну копію Strider',filetypes=[('ZIP Strider','*.zip')])
+        if not archive:return
+        parent=filedialog.askdirectory(parent=self.root,mustexist=True,title='Виберіть папку для окремого профілю')
+        if not parent:return
+        dest=Path(parent).resolve()/('Strider-Restore-'+uuid.uuid4().hex[:8])
+        home=self.home.resolve()
+        if home in dest.parents:
+            messagebox.showerror('Strider','Виберіть папку поза робочим профілем Strider.');return
+        def restore():
+            result=restore_portable_profile(archive,dest)
+            install(dest,self.runtime.folder())
+            cfg=read_json(dest/'config'/'launcher.json',{});cfg['port']=self.runtime.port+1 if self.runtime.port!=65535 else self.runtime.port-1
+            cfg['check_on_start']=False
+            atomic_json(dest/'config'/'launcher.json',cfg)
+            return result
+        self.submit('portable-restore',restore)
 
     def choose_sync_folder(self):
         if self.busy:return
@@ -323,6 +372,12 @@ class Window:
                     self.cloud_status(val)
                     self.status.set('R2 підключено. Тест запису та читання пройдено.')
                     messagebox.showinfo('Strider', 'Підключення R2 підтверджено. Стан першої копії показаний у лаунчері.')
+                elif kind == 'portable-restore':
+                    folder=Path(val['path'])
+                    self.status.set('Копію відновлено окремо. Робоча база не змінена.')
+                    self.info.set(str(folder))
+                    if messagebox.askyesno('Strider',f'Профіль: {folder}\n\nВідкрити його зараз? Створіть у ньому нового адміністратора.'):
+                        subprocess.Popen([sys.executable,str(folder/'launcher'/'bootstrap.py'),'--root',str(folder)])
                 elif kind == 'restore-list':
                     self.status.set('Історію хмарних копій отримано')
                     self.choose_restore(val)

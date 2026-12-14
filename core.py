@@ -23,6 +23,11 @@ def connect(path=None):
  p=Path(path or DB);p.parent.mkdir(parents=True,exist_ok=True);c=sqlite3.connect(p,timeout=30);c.row_factory=sqlite3.Row;c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA journal_mode=WAL');c.create_function('norm',1,norm);c.create_function('kyiv_month',1,kyiv_month);return c
 def init(c):
  c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE, password TEXT, role TEXT);
+ CREATE TABLE IF NOT EXISTS team_identity(id INTEGER PRIMARY KEY CHECK(id=1),uuid TEXT NOT NULL);
+ INSERT OR IGNORE INTO team_identity VALUES(1,lower(hex(randomblob(16))));
+ CREATE TABLE IF NOT EXISTS team_note_receipts(actor INTEGER NOT NULL,nonce TEXT NOT NULL,source TEXT NOT NULL,official_id TEXT NOT NULL,PRIMARY KEY(actor,nonce));
+ CREATE TABLE IF NOT EXISTS team_settings(id INTEGER PRIMARY KEY CHECK(id=1),regions TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS team_disabled(user_id INTEGER PRIMARY KEY REFERENCES users(id));
  CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id),expires TEXT);
  CREATE TABLE IF NOT EXISTS objects(id INTEGER PRIMARY KEY,source TEXT NOT NULL,official_id TEXT NOT NULL,title TEXT,address TEXT,region TEXT,locality TEXT,category TEXT,work_type TEXT,consequence TEXT,lat REAL,lon REAL,manual_lat REAL,manual_lon REAL,manual_reason TEXT,stage TEXT DEFAULT 'Невідомо',stage_date TEXT,stage_note TEXT,stage_author INTEGER,start_date TEXT,status TEXT DEFAULT 'Новий',reason TEXT,owner INTEGER REFERENCES users(id),next_action TEXT,archived INTEGER DEFAULT 0,tags TEXT DEFAULT '',created TEXT,checked TEXT,changed TEXT,revision INTEGER DEFAULT 0,UNIQUE(source,official_id));
  CREATE TABLE IF NOT EXISTS documents(id INTEGER PRIMARY KEY,source TEXT,official_id TEXT,object_id INTEGER REFERENCES objects(id),number TEXT,type TEXT,state TEXT,issued TEXT,modified TEXT,url TEXT,current_hash TEXT,UNIQUE(source,official_id));
@@ -55,10 +60,21 @@ def init(c):
  cols={r[1] for r in c.execute('PRAGMA table_info(objects)')}
  for k,t in [('manual_category','TEXT'),('manual_category_reason','TEXT'),('merged_into','INTEGER REFERENCES objects(id)'),('priority','INTEGER NOT NULL DEFAULT 0'),('added_month','TEXT')]:
   if k not in cols:c.execute(f'ALTER TABLE objects ADD COLUMN {k} {t}')
+ action_cols={r[1] for r in c.execute('PRAGMA table_info(actions)')}
+ for k,t in [('title',"TEXT NOT NULL DEFAULT 'Наступна дія'"),('assignee','INTEGER REFERENCES users(id)')]:
+  if k not in action_cols:c.execute(f'ALTER TABLE actions ADD COLUMN {k} {t}')
+ c.execute('CREATE INDEX IF NOT EXISTS idx_actions_open ON actions(object_id,due) WHERE closed IS NULL')
+ c.execute('CREATE INDEX IF NOT EXISTS idx_actions_assignee ON actions(assignee,object_id) WHERE closed IS NULL')
+ c.execute('UPDATE objects SET next_action=(SELECT min(due) FROM actions WHERE object_id=objects.id AND closed IS NULL) WHERE EXISTS (SELECT 1 FROM actions WHERE object_id=objects.id AND closed IS NULL) AND next_action IS NOT (SELECT min(due) FROM actions WHERE object_id=objects.id AND closed IS NULL)')
  c.execute('UPDATE objects SET added_month=kyiv_month(created) WHERE added_month IS NULL AND created IS NOT NULL')
  c.execute('CREATE INDEX IF NOT EXISTS idx_objects_added_month ON objects(added_month)')
  c.execute('CREATE INDEX IF NOT EXISTS idx_objects_region ON objects(region)')
  c.execute('CREATE INDEX IF NOT EXISTS idx_participants_document ON participants(document_id,version_id)')
+ # Cover MAX(issued) and the document-date predicates without touching wide detail rows.
+ c.execute('CREATE INDEX IF NOT EXISTS idx_docs_object_issued ON documents(object_id,issued)')
+ # Keep dictionaries cheap after a nationwide import; SQLite can walk covering indexes.
+ for col in ('locality','category','work_type','consequence','source'):
+  c.execute(f'CREATE INDEX IF NOT EXISTS idx_objects_options_{col} ON objects({col}) WHERE {col} IS NOT NULL')
  for category in ('Склад/логістика','Промисловість','Комерція','Житло','Інфраструктура','Інше','Невідомо'):
   c.execute('INSERT OR IGNORE INTO dictionaries VALUES(?,?)',('category',category))
  if 'kind' not in {r[1] for r in c.execute('PRAGMA table_info(registry_runs)')}:

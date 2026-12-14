@@ -47,6 +47,8 @@ def merge(c,u,source,target,choices,preview_hash):
    # Both raw facts remain in their document versions. Keep target's projection.
    pass
  for table in ('documents','notes','actions','audit'):c.execute(f'UPDATE {table} SET object_id=? WHERE object_id=?',(target,source))
+ earliest=c.execute('SELECT min(due) FROM actions WHERE object_id=? AND closed IS NULL',(target,)).fetchone()[0]
+ if earliest:fields['next_action']=earliest
  c.execute('UPDATE object_aliases SET object_id=? WHERE object_id=?',(target,source));c.execute('INSERT INTO object_aliases(source,official_id,object_id) VALUES(?,?,?) ON CONFLICT(source,official_id) DO UPDATE SET object_id=excluded.object_id',(a['source'],a['official_id'],target))
  fields.update(revision=b['revision']+1,checked=max(a['checked'] or '',b['checked'] or ''),changed=max(a['changed'] or '',b['changed'] or ''))
  c.execute('UPDATE objects SET '+','.join(k+'=?' for k in fields)+' WHERE id=?',(*fields.values(),target));c.execute('UPDATE objects SET merged_into=?,archived=1,revision=revision+1 WHERE id=?',(target,source));audit(c,target,u['id'],'merge',{'source_id':source,'target_id':target},{'choices':choices});data['post_hash']=digest(related(c,source,target));mid=c.execute('INSERT INTO merges(source_id,target_id,actor,at,snapshot) VALUES(?,?,?,?,?)',(source,target,u['id'],now(),json.dumps(data,ensure_ascii=False))).lastrowid;c.commit();return {'merge_id':mid,'target_id':target}
