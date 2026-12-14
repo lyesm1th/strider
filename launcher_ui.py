@@ -1,0 +1,527 @@
+"""Strider launcher. Local GUI, Git updates, isolated working database, private backups."""
+import argparse
+import json
+import os
+import queue
+import subprocess
+import sys
+import time
+import tkinter as tk
+import uuid
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tkinter import ttk, messagebox, simpledialog
+
+from launcher_engine import Runtime, HTTPSGitHubSource, singleton, DEFAULT_ROOT, read_json, atomic_json, console_python
+from cloud_backup import run_once, test_connection, list_backups, download, validated_endpoint, error_label
+
+
+class GlassButton:
+    """A real mouse/keyboard-operated glass control on the launcher canvas."""
+    def __init__(self, owner, x, y, w, h, kind, text, command, icon='', state='normal', primary=False):
+        self.owner, self.canvas, self.command = owner, owner.canvas, command
+        self.state, self.hover, self.focused = state, False, False
+        self.tag = 'control_' + str(len(owner.controls))
+        self.x, self.y, self.w, self.h = x, y, w, h
+        self.kind, self.primary = kind, primary
+        self.image = self.canvas.create_image(x, y, anchor='nw', tags=self.tag)
+        self.outline = self.canvas.create_rectangle(x+5,y+5,x+w-5,y+h-5,outline='',width=1,tags=self.tag)
+        self.caption = self.canvas.create_text(x+(26 if icon else w/2),y+h/2,anchor='w' if icon else 'center', text=text, fill='#f5f2f5', font=('Segoe UI',20 if primary else 11,'bold' if primary else 'normal'),tags=self.tag)
+        self.symbol = None
+        if icon:
+            self.canvas.coords(self.caption,x+(76 if primary else 57),y+h/2)
+            self.symbol=self.canvas.create_text(x+(35 if primary else 29),y+h/2,text=icon,fill='#f8f4f7',font=('Segoe UI Symbol',25 if primary else 16),tags=self.tag)
+        self.canvas.tag_bind(self.tag,'<Enter>',lambda e:self.set_hover(True))
+        self.canvas.tag_bind(self.tag,'<Leave>',lambda e:self.set_hover(False))
+        self.canvas.tag_bind(self.tag,'<Button-1>',lambda e:self.click())
+        owner.controls.append(self);self.paint()
+    def set_hover(self, value):
+        self.hover=value; self.canvas.configure(cursor='hand2' if value and self.state!='disabled' else '');self.paint()
+    def paint(self):
+        visual='disabled' if self.state=='disabled' else 'hover' if self.hover else 'normal'
+        self.canvas.itemconfigure(self.image,image=self.owner.images['glass-'+self.kind+'-'+visual])
+        self.canvas.itemconfigure(self.caption,fill='#aaa3af' if self.state=='disabled' else '#f5f2f5')
+        if self.symbol:self.canvas.itemconfigure(self.symbol,fill='#8c8491' if self.state=='disabled' else '#f8f4f7')
+        self.canvas.itemconfigure(self.outline,outline='#f8a6b4' if self.focused and self.state!='disabled' else '')
+    def configure(self, **kw):
+        if 'state' in kw:self.state=kw['state']
+        if 'text' in kw:self.canvas.itemconfigure(self.caption,text=kw['text'])
+        self.paint()
+    def click(self):
+        if self.state!='disabled':
+            self.owner.focus_control(self)
+            return self.command()
+
+
+class Window:
+    def __init__(self, root, home, minimized=False):
+        self.root = root
+        self.home = Path(home)
+        self.runtime = Runtime(home)
+        self.remote = HTTPSGitHubSource(home, self.runtime.settings['repo'], self.runtime.settings.get('branch', 'main'))
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.events = queue.Queue()
+        self.busy = False
+        self.pending = None
+        self.demo = False
+        self.restart = False
+        self.closing = False
+        self.rejected_commit = None
+        self.rejected_reason = None
+        root.title('Strider Launcher')
+        root.geometry('1000x640');root.resizable(False,False)
+        root.configure(bg='#17151c')
+        root.protocol('WM_DELETE_WINDOW', root.iconify)
+        # Native title bar uses the OS's dark theme and rounded-corner request where supported.
+        if os.name=='nt':
+            try:
+                import ctypes
+                from ctypes import wintypes
+                root.update_idletasks()
+                user=ctypes.windll.user32;user.GetParent.argtypes=[wintypes.HWND];user.GetParent.restype=wintypes.HWND
+                hwnd=user.GetParent(root.winfo_id())
+                dark=ctypes.c_int(1);corner=ctypes.c_int(2)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd,20,ctypes.byref(dark),ctypes.sizeof(dark))
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd,33,ctypes.byref(corner),ctypes.sizeof(corner))
+            except Exception:pass
+        self.assets=Path(__file__).resolve().parent/'assets'
+        self.images={p.stem:tk.PhotoImage(file=str(p)) for p in self.assets.glob('*.png')}
+        try:
+            root.iconphoto(True,self.images['strider-icon'])
+            if os.name=='nt':root.iconbitmap(str(self.assets/'strider.ico'))
+        except tk.TclError:pass
+        style=ttk.Style(root);style.theme_use('clam')
+        style.configure('.',font=('Segoe UI',11),background='#242129',foreground='#f4eff5')
+        style.configure('TFrame',background='#242129');style.configure('TLabel',background='#242129',foreground='#f4eff5')
+        style.configure('TButton',background='#39333f',foreground='#f6f2f6',borderwidth=0,padding=(13,10),relief='flat')
+        style.map('TButton',background=[('disabled','#29252e'),('active','#574552')])
+        style.configure('TEntry',fieldbackground='#39333f',foreground='#ffffff',insertcolor='#ffffff')
+        style.configure('Treeview',background='#29262e',fieldbackground='#29262e',foreground='#f4eff5',rowheight=30)
+        self.canvas=tk.Canvas(root,width=1000,height=640,highlightthickness=0,bd=0,bg='#17151c',takefocus=True)
+        self.canvas.pack(fill='both',expand=True);c=self.canvas
+        self.controls=[];self.focused=None
+        c.create_image(0,0,anchor='nw',image=self.images['launcher-bg'])
+        c.create_image(36,34,anchor='nw',image=self.images['strider-wordmark'])
+        c.create_line(282,42,282,91,fill='#d84251',width=2)
+        c.create_image(304,45,anchor='nw',image=self.images['company-logo'])
+        c.create_text(37,108,anchor='w',text='Реєстр будівельних об’єктів',font=('Segoe UI',14),fill='#c1b9c7')
+        c.create_text(965,53,anchor='e',text='РОБОЧИЙ ПРОСТІР',font=('Segoe UI',9,'bold'),fill='#b6a7b7')
+        c.create_line(35,140,965,140,fill='#51404d')
+        self.version=tk.StringVar();self.status=tk.StringVar(value='Підготовка…');self.cloud=tk.StringVar(value='Резервування: перевірка…');self.info=tk.StringVar(value='')
+        self.db_status=tk.StringVar(value='Підготовка локального сервера…')
+        self.open_btn=GlassButton(self,36,168,478,114,'hero','Запустити Strider',lambda:webbrowser.open(self.runtime.url),icon='▶',primary=True,state='disabled')
+        self.check_btn=GlassButton(self,36,299,478,55,'action','Перевірити оновлення',self.check,icon='↻')
+        self.cloud_btn=GlassButton(self,36,365,478,55,'action','Налаштувати резервне копіювання',self.configure_cloud,icon='☁')
+        self.update_btn=GlassButton(self,36,431,478,55,'action','Встановити оновлення',self.apply,icon='↓',state='disabled')
+        c.create_text(39,514,anchor='w',text='Ваші дані залишаються на ПК під час оновлень.',font=('Segoe UI',10),fill='#b7aab9')
+        c.create_image(552,159,anchor='nw',image=self.images['glass-panel-normal'])
+        self.canvas_var(self.version,575,184,width=365,font=('Segoe UI',12,'bold'))
+        c.create_line(575,209,944,209,fill='#51454f')
+        self.section_label('ОНОВЛЕННЯ',575,224)
+        self.canvas_var(self.status,575,249,width=365,font=('Segoe UI',11),anchor='nw')
+        self.canvas_var(self.info,575,301,width=365,font=('Segoe UI',9),fill='#b9adbd',anchor='nw',limit=100)
+        c.create_line(575,334,944,334,fill='#51454f')
+        self.section_label('ЛОКАЛЬНА БАЗА',575,349)
+        self.canvas_var(self.db_status,575,373,width=365,font=('Segoe UI',10),anchor='nw')
+        c.create_line(575,404,944,404,fill='#51454f')
+        self.section_label('ХМАРНА КОПІЯ',575,419)
+        self.canvas_var(self.cloud,575,444,width=365,font=('Segoe UI',10),anchor='nw',limit=155)
+        self.auto_check=tk.BooleanVar(value=self.runtime.settings.get('check_on_start',True))
+        self.toggle_tag='startup_switch'
+        c.create_text(39,547,text='Автоперевірка при запуску',font=('Segoe UI',11),fill='#e4dce7',anchor='w')
+        self.switch_track=c.create_rectangle(267,534,315,560,outline='',fill='#6c6672',tags=self.toggle_tag)
+        self.switch_left=c.create_oval(254,534,280,560,outline='',fill='#6c6672',tags=self.toggle_tag)
+        self.switch_right=c.create_oval(302,534,328,560,outline='',fill='#6c6672',tags=self.toggle_tag)
+        self.switch_knob=c.create_oval(258,538,276,556,fill='#fff',outline='',tags=self.toggle_tag)
+        c.tag_bind(self.toggle_tag,'<Button-1>',lambda e:self.toggle_startup());c.tag_bind(self.toggle_tag,'<Enter>',lambda e:c.configure(cursor='hand2'));c.tag_bind(self.toggle_tag,'<Leave>',lambda e:c.configure(cursor=''))
+        self.paint_switch()
+        c.create_text(963,547,text='HTTPS · без Git for Windows',font=('Segoe UI',9),fill='#b7aab9',anchor='e')
+        c.create_image(34,571,anchor='nw',image=self.images['glass-toolbar-normal'])
+        self.demo_btn=GlassButton(self,44,581,142,42,'small','Демо-режим',self.switch_demo)
+        self.github_btn=GlassButton(self,193,581,142,42,'small','GitHub',self.connect_github)
+        self.settings_btn=GlassButton(self,342,581,224,44,'footer','Налаштування',self.settings_menu)
+        self.logs_btn=GlassButton(self,573,581,142,42,'small','Журнал',lambda:self.folder(self.home/'logs'))
+        self.data_btn=GlassButton(self,722,581,224,44,'footer','Папка даних',lambda:self.folder(self.home/'data'))
+        self.actions=[self.check_btn,self.demo_btn,self.github_btn,self.cloud_btn,self.settings_btn]
+        c.bind('<Tab>',lambda e:self.cycle_focus(1));c.bind('<Shift-Tab>',lambda e:self.cycle_focus(-1));c.bind('<ISO_Left_Tab>',lambda e:self.cycle_focus(-1));c.bind('<Return>',self.keyboard_activate);c.bind('<space>',self.keyboard_activate)
+        c.focus_set()
+        self.refresh_version()
+        self.submit('startup-check' if self.auto_check.get() else 'start', self.startup_check if self.auto_check.get() else self.start_local)
+        root.after(200, self.drain)
+        root.after(6*60*60*1000, self.backup_tick)
+        if minimized:
+            root.after(300, root.iconify)
+
+    def section_label(self,text,x,y):
+        self.canvas.create_text(x,y,text=text,anchor='nw',fill='#bbaebd',font=('Segoe UI',9,'bold'))
+
+    def canvas_var(self,var,x,y,width=365,font=('Segoe UI',11),fill='#f4eff5',anchor='w',limit=125):
+        def text():
+            value=var.get()
+            return value if len(value)<=limit else value[:limit-1]+'…'
+        item=self.canvas.create_text(x,y,text=text(),width=width,font=font,fill=fill,anchor=anchor)
+        var.trace_add('write',lambda *args:self.canvas.itemconfigure(item,text=text()))
+        return item
+
+    def focus_control(self, control):
+        if self.focused:self.focused.focused=False;self.focused.paint()
+        self.focused=control;control.focused=True;control.paint();self.canvas.focus_set()
+
+    def cycle_focus(self, step):
+        active=[x for x in self.controls if x.state!='disabled']
+        if active:
+            index=active.index(self.focused) if self.focused in active else (-1 if step==1 else 0)
+            self.focus_control(active[(index+step)%len(active)])
+        return 'break'
+
+    def keyboard_activate(self,event):
+        if self.focused:self.focused.click()
+        return 'break'
+
+    def paint_switch(self):
+        on=self.auto_check.get();color='#c9273d' if on else '#625a69'
+        for item in (self.switch_track,self.switch_left,self.switch_right):self.canvas.itemconfigure(item,fill=color)
+        x=306 if on else 258;self.canvas.coords(self.switch_knob,x,538,x+18,556)
+
+    def toggle_startup(self):
+        value=not self.auto_check.get()
+        cfg=read_json(self.home/'config'/'launcher.json',{});cfg['check_on_start']=value
+        try:atomic_json(self.home/'config'/'launcher.json',cfg)
+        except OSError:messagebox.showerror('Strider','Не вдалося зберегти налаштування');return
+        self.auto_check.set(value);self.paint_switch()
+
+    def settings_menu(self):
+        if self.busy:return
+        menu=tk.Menu(self.root,tearoff=False,bg='#2d2832',fg='#f5f1f6',activebackground='#9f293d',activeforeground='white',font=('Segoe UI',11))
+        menu.add_command(label='Створити копію зараз',command=lambda:self.submit('backup',lambda:run_once(self.home,True)))
+        menu.add_command(label='Відновити з хмари',command=self.restore)
+        menu.add_command(label='Створити адміністратора',command=self.admin)
+        menu.add_command(label='Автоперевірка при запуску: '+('увімкнено' if self.auto_check.get() else 'вимкнено'),command=self.toggle_startup)
+        menu.add_separator();menu.add_command(label='Завершити роботу',command=self.close)
+        try:menu.tk_popup(self.root.winfo_rootx()+342,self.root.winfo_rooty()+500)
+        finally:menu.grab_release()
+
+    def folder(self, p):
+        if os.name == 'nt':
+            os.startfile(str(p))
+        else:
+            subprocess.Popen(['xdg-open', str(p)])
+
+    def refresh_version(self):
+        version = read_json(self.runtime.folder() / 'version.json', {}).get('version', 'невідома')
+        self.version.set(f'Версія {version}  ·  ' + ('ДЕМО' if self.demo else 'РОБОЧА БАЗА'))
+
+    def submit(self, kind, fn):
+        if self.busy or self.closing:
+            return False
+        self.busy = True
+        for btn in [*self.actions, self.update_btn]:
+            btn.configure(state='disabled')
+        if kind in ('start','startup-check','apply','demo','restore-adopt'):self.open_btn.configure(state='disabled')
+        if kind != 'periodic':
+            self.status.set({'start': 'Запуск сервера…', 'check': 'Перевірка GitHub…', 'apply': 'Тести, резервна копія та встановлення…', 'backup': 'Резервування…', 'demo': 'Перемикання середовища…', 'admin': 'Створення адміністратора…', 'cloud-setup': 'Перевірка доступу до R2…', 'restore-list': 'Отримання історії хмарних копій…', 'restore-download': 'Завантаження та перевірка копії…', 'restore-adopt': 'Резервування поточної та відновлення нової бази…'}.get(kind, 'Виконується…'))
+        future = self.pool.submit(fn)
+        def done(f):
+            try:
+                self.events.put((kind, f.result(), None))
+            except Exception as e:
+                err = error_label(e) if kind.startswith(('cloud-', 'restore-')) else str(e)
+                self.events.put((kind, None, err))
+        future.add_done_callback(done)
+        return True
+
+    def cloud_status(self, state):
+        state = state or {}
+        status = {'verified': 'Хмарна копія підтверджена (HEAD)', 'not_configured': 'Хмара не налаштована', 'sync_folder_unverified': 'Скопійовано у папку; хмара не підтверджена', 'error': 'Помилка хмарної копії', 'pending': 'Очікує завантаження'}.get(state.get('cloud_status'), 'Очікування')
+        receipt = state.get('cloud_receipt', {})
+        self.cloud.set('Резервування: ' + status + '\nЛокальна копія: ' + str(state.get('local_utc', '—'))[:19] + ' UTC · Хмара: ' + str(receipt.get('verified_utc', '—'))[:19] + (' UTC' if receipt.get('verified_utc') else '') + (' · ' + state['error'][:100] if state.get('error') else ''))
+
+    def drain(self):
+        try:
+            while True:
+                kind, val, err = self.events.get_nowait()
+                self.busy = False
+                running=bool(self.runtime.server and self.runtime.server.poll() is None)
+                self.db_status.set(('Демобаза' if self.demo else 'Робоча база')+' · сервер працює' if running else 'Сервер не запущено')
+                self.open_btn.configure(state='normal' if running else 'disabled')
+                for btn in self.actions:
+                    btn.configure(state='normal')
+                if err:
+                    self.status.set('Помилка: ' + err[:350])
+                    self.info.set('Дані та резервні копії не видалені. Перевірте журнали або налаштування.')
+                    if kind in ('cloud-setup', 'restore-list', 'restore-download', 'restore-adopt'):
+                        messagebox.showerror('Strider', 'Операцію не завершено: ' + err[:240])
+                elif kind in ('check', 'startup-check'):
+                    commit, giterr, backup = val
+                    self.pending = commit if commit and commit != self.runtime.current else None
+                    if giterr:
+                        self.status.set('GitHub: ' + giterr[:240])
+                        self.info.set('Локальна версія залишається доступною.')
+                    else:
+                        self.status.set('Оновлення завантажене та перевірене: ' + self.pending[:12] if self.pending else 'Встановлено актуальну версію')
+                        self.info.set('Остання перевірка: ' + time.strftime('%H:%M:%S'))
+                    if backup is not None:
+                        self.cloud_status(backup)
+                    if kind == 'startup-check' and self.pending:
+                        self.submit('apply', lambda: self.runtime.apply(self.pending, self.demo))
+                elif kind == 'apply':
+                    self.pending = None
+                    self.refresh_version()
+                    self.restart = True
+                    self.close()
+                    return
+                elif kind == 'backup':
+                    self.cloud_status(val)
+                    self.status.set('Перевірку резервування завершено')
+                elif kind == 'cloud-setup':
+                    self.cloud_status(val)
+                    self.status.set('R2 підключено. Тест запису та читання пройдено.')
+                    messagebox.showinfo('Strider', 'Підключення R2 підтверджено. Стан першої копії показаний у лаунчері.')
+                elif kind == 'restore-list':
+                    self.status.set('Історію хмарних копій отримано')
+                    self.choose_restore(val)
+                elif kind == 'restore-download':
+                    self.status.set('Копію завантажено; контрольні суми і SQLite перевірені')
+                    self.info.set(str(val))
+                    if messagebox.askyesno('Strider — відновлення', 'Перевірену копію збережено окремо.\n\nЗробити її робочою базою? Поточну базу буде зарезервовано, сервер перезапущено, потрібен повторний вхід.'):
+                        self.submit('restore-adopt', lambda val=val: self.runtime.adopt_backup(val))
+                elif kind == 'restore-adopt':
+                    self.status.set('Відновлену базу встановлено')
+                    self.info.set('Попередня база: ' + str(val or 'не існувала'))
+                    messagebox.showinfo('Strider', 'Відновлення завершено. Відкрийте Strider та увійдіть.')
+                elif kind == 'demo':
+                    self.refresh_version()
+                    self.demo_btn.configure(text='Робоча база' if self.demo else 'Демо-режим')
+                    self.status.set('Сервер запущено')
+                elif kind == 'admin':
+                    self.status.set('Адміністратора створено')
+                    messagebox.showinfo('Strider', 'Адміністратора створено. Відкрийте Strider та увійдіть.')
+                else:
+                    self.status.set('Сервер запущено · перевірка вручну')
+                    self.cloud_status(read_json(self.home / 'state' / 'backup.json', {}))
+                if not self.busy:
+                    self.update_btn.configure(state='normal' if self.pending else 'disabled')
+        except queue.Empty:
+            pass
+        if not self.closing:
+            self.root.after(200, self.drain)
+
+    def probe(self, backup=True):
+        commit, err, state = None, None, None
+        try:
+            from credentials import load_github
+            self.remote.token = load_github(self.home)
+            remote = self.remote.fetch()
+            if remote != self.runtime.current:
+                if remote == self.rejected_commit:
+                    raise RuntimeError(self.rejected_reason)
+                try:
+                    folder=self.remote.stage(remote)  # stage and test while old server is still running
+                    def ver(p):return tuple(int(n) for n in read_json(p/'version.json')['version'].split('.'))
+                    if ver(folder)<ver(self.runtime.folder()):raise RuntimeError('На GitHub опубліковано старішу версію. Локальна версія не буде знижена.')
+                except Exception as e:
+                    self.rejected_commit, self.rejected_reason = remote, str(e)
+                    raise
+            commit = remote
+        except Exception as e:
+            err = str(e)
+        if backup and not self.demo:
+            state = run_once(self.home)
+        return commit, err, state
+
+    def check(self):
+        self.rejected_commit = None  # allow an explicit retry of a rejected release
+        self.submit('check', lambda: self.probe(False))
+
+    def start_local(self):
+        self.runtime.start()
+        if not self.demo: return run_once(self.home)
+
+    def startup_check(self):
+        self.runtime.start()
+        return self.probe(True)
+
+    def backup_tick(self):
+        if not self.demo:
+            self.submit('backup', lambda: run_once(self.home))
+        self.root.after(6*60*60*1000, self.backup_tick)
+
+    def apply(self):
+        if not self.pending:
+            return
+        commit = self.pending
+        if messagebox.askyesno('Strider', 'Збережіть введені дані в браузері. Сервер буде коротко перезапущено. Встановити ' + commit[:12] + '?'):
+            self.submit('apply', lambda: self.runtime.apply(commit, self.demo))
+
+    def connect_github(self):
+        if self.busy: return
+        if os.name != 'nt':
+            messagebox.showinfo('Strider','Захищене зберігання токена доступне у Windows.');return
+        token=simpledialog.askstring('Доступ до GitHub','Введіть fine-grained token для strider (Contents: Read-only).',show='*',parent=self.root)
+        if not token: return
+        from credentials import save_github
+        try: save_github(self.home,token.strip())
+        except Exception: messagebox.showerror('Strider','Не вдалося захищено зберегти токен');return
+        self.check()
+
+    def switch_demo(self):
+        if self.busy:
+            return
+        if not messagebox.askyesno('Strider', 'Перезапустити сервер в іншому середовищі? Збережіть незавершені зміни.'):
+            return
+        target = not self.demo
+        def task():
+            self.runtime.stop()
+            self.runtime.start(demo=target)
+            self.demo = target
+        self.submit('demo', task)
+
+    def admin(self):
+        if self.busy or self.demo:
+            return
+        name = simpledialog.askstring('Перший адміністратор', 'Ім’я користувача:', initialvalue='admin', parent=self.root)
+        if not name:
+            return
+        pw = simpledialog.askstring('Перший адміністратор', 'Пароль (від 12 символів):', show='*', parent=self.root)
+        if not pw:
+            return
+        if len(pw) < 12:
+            messagebox.showerror('Strider', 'Пароль надто короткий')
+            return
+        pw2 = simpledialog.askstring('Перший адміністратор', 'Повторіть пароль:', show='*', parent=self.root)
+        if pw != pw2:
+            messagebox.showerror('Strider', 'Паролі не збігаються')
+            return
+        def task():
+            script = "import json,sys;from core import connect,init,password;c=connect();init(c);u,p=json.load(sys.stdin);c.execute('BEGIN IMMEDIATE');assert not c.execute(\"SELECT 1 FROM users WHERE role='admin'\").fetchone(),'Administrator already exists';c.execute(\"INSERT INTO users(name,password,role) VALUES(?,?,'admin')\",(u,password(p)));c.commit();c.close()"
+            p = subprocess.run([console_python(), '-c', script], input=json.dumps([name, pw]).encode(), cwd=self.runtime.folder(), env=self.runtime.env(), capture_output=True, timeout=30, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if p.returncode:
+                raise RuntimeError('Адміністратор вже існує або не вдалося створити користувача')
+        self.submit('admin', task)
+
+    def configure_cloud(self):
+        if self.busy:
+            return
+        if os.name != 'nt':
+            messagebox.showinfo('Strider', 'Захищене введення ключів доступне у Windows.')
+            return
+        cfg = read_json(self.home / 'config' / 'cloud.json', {})
+        dlg = tk.Toplevel(self.root)
+        dlg.title('Cloudflare R2 · Strider')
+        dlg.transient(self.root)
+        dlg.grab_set()
+        f = ttk.Frame(dlg, padding=20)
+        f.pack(fill='both', expand=True)
+        ttk.Label(f, text='Приватне сховище strider-backups', font=('Segoe UI', 12, 'bold')).grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 12))
+        endpoint = tk.StringVar(value=cfg.get('endpoint_url', ''))
+        access, secret = tk.StringVar(), tk.StringVar()
+        for i, (label, var, hidden) in enumerate([('S3 API Endpoint', endpoint, False), ('Access Key ID', access, True), ('Secret Access Key', secret, True)], 1):
+            ttk.Label(f, text=label).grid(row=i, column=0, sticky='w', padx=(0, 8), pady=5)
+            ttk.Entry(f, textvariable=var, width=60, show='*' if hidden else '').grid(row=i, column=1, sticky='ew', pady=5)
+        ttk.Label(f, text='Ключі зберігаються тільки на цьому ПК через Windows DPAPI.\nКлючі не додаються до GitHub та резервної копії.', wraplength=500).grid(row=4, column=0, columnspan=2, sticky='w', pady=8)
+        def save():
+            pair = (access.get().strip(), secret.get().strip())
+            new_cfg = dict(cfg, provider='s3', endpoint_url=endpoint.get().strip(), bucket='strider-backups', profile='')
+            try:
+                validated_endpoint(new_cfg)
+                if not all(pair):
+                    raise ValueError('Введіть обидва ключі')
+            except ValueError as e:
+                messagebox.showerror('Strider', str(e), parent=dlg)
+                return
+            access.set('')
+            secret.set('')
+            dlg.destroy()
+            def task():
+                try:
+                    import boto3
+                except ImportError:
+                    raise RuntimeError('У збірці відсутній вбудований клієнт R2. Перевстановіть повний Strider Setup; база даних збережеться.') from None
+                test_connection(new_cfg, key_pair=pair)
+                from credentials import save as store_credentials
+                store_credentials(self.home, *pair)
+                atomic_json(self.home / 'config' / 'cloud.json', new_cfg)
+                return run_once(self.home, True)
+            self.submit('cloud-setup', task)
+        ttk.Button(f, text='Перевірити та зберегти', command=save).grid(row=5, column=1, sticky='e', pady=6)
+
+    def restore(self):
+        if self.busy or self.demo:
+            return
+        cfg = read_json(self.home / 'config' / 'cloud.json', {})
+        if cfg.get('provider') != 's3':
+            messagebox.showinfo('Strider', 'Спочатку налаштуйте R2.')
+            return
+        self.submit('restore-list', lambda: list_backups(cfg, root=self.home))
+
+    def choose_restore(self, copies):
+        if not copies:
+            messagebox.showinfo('Strider', 'У хмарному сховищі немає резервних копій Strider.')
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title('Хмарні резервні копії')
+        dlg.geometry('810x420')
+        dlg.transient(self.root)
+        dlg.grab_set()
+        f = ttk.Frame(dlg, padding=15)
+        f.pack(fill='both', expand=True)
+        table=ttk.Frame(f);table.pack(side='top',fill='both',expand=True)
+        tree = ttk.Treeview(table, columns=('date', 'pc', 'size'), show='headings', selectmode='browse')
+        for key, title, width in [('date', 'Дата UTC', 250), ('pc', 'Ідентифікатор ПК', 220), ('size', 'Розмір', 110)]:
+            tree.heading(key, text=title)
+            tree.column(key, width=width)
+        scroll = ttk.Scrollbar(table, orient='vertical', command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side='left',fill='both',expand=True)
+        scroll.pack(side='right',fill='y')
+        for i, row in enumerate(copies):
+            tree.insert('', 'end', iid=str(i), values=(row['date'][:19], row['key'].split('/')[2], f"{row['bytes']/1024**2:.2f} МБ"))
+        tree.selection_set('0')
+        def load():
+            selection = tree.selection()
+            if not selection:
+                return
+            key = copies[int(selection[0])]['key']
+            cfg = read_json(self.home / 'config' / 'cloud.json')
+            out = self.home / 'backups' / 'restore-test' / ('restored-' + uuid.uuid4().hex + '.sqlite3')
+            dlg.destroy()
+            self.submit('restore-download', lambda: download(cfg, key, out, root=self.home))
+        ttk.Button(f, text='Завантажити та перевірити', command=load).pack(pady=10, anchor='e')
+
+    def close(self):
+        if self.busy and not self.restart:
+            messagebox.showinfo('Strider', 'Завершіть поточну операцію перед закриттям.')
+            return
+        if not self.restart and not messagebox.askyesno('Strider', 'Закрити лаунчер та зупинити сервер і резервування?'):
+            return
+        self.closing = True
+        self.pool.shutdown(wait=True)
+        self.runtime.stop()
+        self.root.destroy()
+
+
+def main(home=None, minimized=False):
+    home = Path(home or DEFAULT_ROOT)
+    restart = False
+    try:
+        with singleton(home):
+            root = tk.Tk()
+            w = Window(root, home, minimized=minimized)
+            root.mainloop()
+            restart = w.restart
+    except Exception as e:
+        try:
+            messagebox.showerror('Strider Launcher', str(e))
+        except Exception:
+            print(e, file=sys.stderr)
+    if restart:
+        subprocess.Popen([sys.executable, str(home / 'launcher' / 'bootstrap.py'), '--root', str(home)])
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser()
+    p.add_argument('--root', type=Path, default=DEFAULT_ROOT)
+    p.add_argument('--minimized', action='store_true')
+    a = p.parse_args()
+    main(a.root, minimized=a.minimized)

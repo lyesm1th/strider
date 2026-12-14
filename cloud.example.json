@@ -1,0 +1,12 @@
+{
+  "provider": "none",
+  "interval_hours": 6,
+  "retry_minutes": 5,
+  "local_retention_days": 30,
+  "endpoint_url": "https://1701beb56e23be80c7e22291f8c70fe3.r2.cloudflarestorage.com",
+  "bucket": "strider-backups",
+  "prefix": "strider/production",
+  "region": "auto",
+  "profile": "",
+  "folder": ""
+}

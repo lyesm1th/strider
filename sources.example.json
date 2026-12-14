@@ -1,0 +1,11 @@
+{
+  "edessb": {
+    "enabled": false,
+    "url": "https://data.gov.ua/dataset/24c0ce1c-8cc5-4f4c-9847-d713043a6a8a/resource/f33311fa-dc3f-4398-a3f1-88e7d20c8e2b/download/public_data_2026-01-01_2026-11-01.zip",
+    "resource_page": "https://data.gov.ua/dataset/5255ea7e-6f94-41e4-86eb-ad578aea853c/resource/f33311fa-dc3f-4398-a3f1-88e7d20c8e2b",
+    "filename_prefix": "public_data_",
+    "interval_hours": 24,
+    "mapping": {},
+    "period": "Не підтверджено за вмістом"
+  }
+}

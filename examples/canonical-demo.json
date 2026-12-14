@@ -1,0 +1,22 @@
+[
+  {
+    "document_id": "DEMO-DOCUMENT-001",
+    "object_id": "DEMO-OBJECT-001",
+    "title": "Умовний логістичний комплекс (ТЕСТ)",
+    "address": "Львів, умовна тестова адреса",
+    "region": "Львівська",
+    "locality": "Львів",
+    "category": "Склад/логістика",
+    "work_type": "Нове будівництво",
+    "number": "DEMO-001",
+    "type": "Дозвіл",
+    "state": "Умовний документ",
+    "issued": "2026-11-01",
+    "modified": "2026-11-02",
+    "lat": 49.84,
+    "lon": 24.03,
+    "participants": [
+      {"name": "Умовне підприємство (ТЕСТ)", "entity_type": "company", "role": "замовник"}
+    ]
+  }
+]
