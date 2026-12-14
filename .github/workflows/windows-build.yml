@@ -1,0 +1,37 @@
+name: Strider Windows installer
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'version.json'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source is present
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'build/build_windows.py')) { throw 'Application source has not been uploaded' }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install compiler dependency on build runner only
+        run: choco install innosetup --yes --no-progress
+      - name: Unit tests
+        run: python -m unittest test_strider test_launcher test_https test_layout
+      - name: Compile installer
+        shell: pwsh
+        run: python build/build_windows.py --work "$env:RUNNER_TEMP/strider-build"
+      - name: Install and reinstall smoke test
+        shell: pwsh
+        run: python build/smoke_windows.py "$env:RUNNER_TEMP/strider-build/output/Strider-Setup.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Strider-Windows-x64
+          path: ${{ runner.temp }}/strider-build/output/
+          if-no-files-found: error
