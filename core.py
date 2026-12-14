@@ -5,15 +5,22 @@ DB=Path(os.environ.get('STRIDER_DB','data/real.sqlite3'))
 STATES=['Новий','В роботі','Чекаємо','Опрацьований','Нецікавий']
 STAGES=['Невідомо','Роботи не почались — підтверджено','Підготовчі роботи','Будується','Призупинено','Завершено/введено']
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
-def today():
- try:zone=ZoneInfo('Europe/Kyiv')
+def kyiv_zone():
+ try:return ZoneInfo('Europe/Kyiv')
  except ZoneInfoNotFoundError:
-  with (Path(__file__).resolve().parent/'assets/Europe-Kyiv.tz').open('rb') as f:zone=ZoneInfo.from_file(f,key='Europe/Kyiv')
- return dt.datetime.now(zone).date().isoformat()
+  with (Path(__file__).resolve().parent/'assets/Europe-Kyiv.tz').open('rb') as f:return ZoneInfo.from_file(f,key='Europe/Kyiv')
+KYIV=kyiv_zone()
+def today():return dt.datetime.now(KYIV).date().isoformat()
+def kyiv_month(value):
+ if value:
+  d=dt.datetime.fromisoformat(value)
+  if d.tzinfo is None:d=d.replace(tzinfo=dt.timezone.utc)
+  return d.astimezone(KYIV).strftime('%Y-%m')
+
 def digest(x): return hashlib.sha256(json.dumps(x,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 def norm(x): return ' '.join(unicodedata.normalize('NFKC',str(x or '')).lower().replace('’',"'").replace('ʼ',"'").split())
 def connect(path=None):
- p=Path(path or DB);p.parent.mkdir(parents=True,exist_ok=True);c=sqlite3.connect(p,timeout=30);c.row_factory=sqlite3.Row;c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA journal_mode=WAL');c.create_function('norm',1,norm);return c
+ p=Path(path or DB);p.parent.mkdir(parents=True,exist_ok=True);c=sqlite3.connect(p,timeout=30);c.row_factory=sqlite3.Row;c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA journal_mode=WAL');c.create_function('norm',1,norm);c.create_function('kyiv_month',1,kyiv_month);return c
 def init(c):
  c.executescript('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT UNIQUE, password TEXT, role TEXT);
  CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id),expires TEXT);
@@ -34,6 +41,8 @@ def init(c):
  CREATE TABLE IF NOT EXISTS public_permit_cards(document_id INTEGER PRIMARY KEY REFERENCES documents(id),checked TEXT NOT NULL,payload TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS registry_runs(id INTEGER PRIMARY KEY,regions TEXT NOT NULL,state TEXT NOT NULL, requested TEXT NOT NULL,updated TEXT NOT NULL,stats TEXT,error TEXT,auto INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS registry_snapshots(scope TEXT PRIMARY KEY,checksum TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS national_reports(run_id INTEGER PRIMARY KEY REFERENCES registry_runs(id),completed TEXT NOT NULL,month TEXT NOT NULL,filename TEXT NOT NULL,checksum TEXT NOT NULL,count INTEGER NOT NULL,period TEXT);
+ CREATE TABLE IF NOT EXISTS national_report_objects(object_id INTEGER PRIMARY KEY REFERENCES objects(id),run_id INTEGER NOT NULL REFERENCES national_reports(run_id));
  CREATE TABLE IF NOT EXISTS filters(id INTEGER PRIMARY KEY,user_id INTEGER,name TEXT,query TEXT);
  CREATE TABLE IF NOT EXISTS object_fact_state(object_id INTEGER REFERENCES objects(id),field TEXT,version_id INTEGER REFERENCES versions(id),observed TEXT,value TEXT,PRIMARY KEY(object_id,field));
  CREATE TABLE IF NOT EXISTS note_versions(id INTEGER PRIMARY KEY,note_id INTEGER REFERENCES notes(id),editor INTEGER REFERENCES users(id),at TEXT,old_text TEXT,new_text TEXT);
@@ -44,11 +53,14 @@ def init(c):
  CREATE TABLE IF NOT EXISTS dictionaries(kind TEXT,value TEXT,PRIMARY KEY(kind,value));
  CREATE INDEX IF NOT EXISTS idx_objects_effective_coords ON objects(coalesce(manual_lat,lat),coalesce(manual_lon,lon));CREATE INDEX IF NOT EXISTS idx_objects_address ON objects(address);CREATE INDEX IF NOT EXISTS idx_docs_object ON documents(object_id);CREATE INDEX IF NOT EXISTS idx_objects_queue ON objects(status,owner,next_action);''');
  cols={r[1] for r in c.execute('PRAGMA table_info(objects)')}
- for k,t in [('manual_category','TEXT'),('manual_category_reason','TEXT'),('merged_into','INTEGER REFERENCES objects(id)')]:
+ for k,t in [('manual_category','TEXT'),('manual_category_reason','TEXT'),('merged_into','INTEGER REFERENCES objects(id)'),('priority','INTEGER NOT NULL DEFAULT 0'),('added_month','TEXT')]:
   if k not in cols:c.execute(f'ALTER TABLE objects ADD COLUMN {k} {t}')
+ c.execute('UPDATE objects SET added_month=kyiv_month(created) WHERE added_month IS NULL AND created IS NOT NULL')
+ c.execute('CREATE INDEX IF NOT EXISTS idx_objects_added_month ON objects(added_month)')
+ c.execute('CREATE INDEX IF NOT EXISTS idx_objects_region ON objects(region)')
  for category in ('Склад/логістика','Промисловість','Комерція','Житло','Інфраструктура','Інше','Невідомо'):
   c.execute('INSERT OR IGNORE INTO dictionaries VALUES(?,?)',('category',category))
- c.execute('PRAGMA user_version=2');c.commit()
+ c.execute('PRAGMA user_version=3');c.commit()
 def password(p,salt=None):
  salt=salt or secrets.token_hex(16);return salt+'$'+hashlib.pbkdf2_hmac('sha256',p.encode(),salt.encode(),250000).hex()
 def check_password(p,stored):return hmac.compare_digest(password(p,stored.split('$')[0]),stored)
@@ -110,13 +122,13 @@ def ingest(c,source,rows,checksum='',period='',fail=False):
    if old and (not obj or old['object_id']!=obj['id']):
     c.execute('INSERT INTO conflicts(object_id,document_id,reason,payload) VALUES(?,?,?,?)',(old['object_id'],old['id'],'Документ посилається на інший об’єкт',json.dumps(x,ensure_ascii=False)));stats['conflicts']+=1;continue
    if not obj:
-    oid=c.execute('INSERT INTO objects(source,official_id,created,checked,changed) VALUES(?,?,?,?,?)',(source,x['object_id'],now(),now(),now())).lastrowid;stats['objects']+=1
+    oid=c.execute('INSERT INTO objects(source,official_id,created,checked,changed,added_month) VALUES(?,?,?,?,?,?)',(source,x['object_id'],now(),now(),now(),today()[:7])).lastrowid;stats['objects']+=1
    else:oid=obj['id']
    if not obj and x.get('address') and (source!='edessb' or x['address'].count(',')>=3):
     for candidate in c.execute('SELECT id FROM objects WHERE id!=? AND merged_into IS NULL AND address=? LIMIT 20',(oid,x['address'])).fetchall():
      c.execute('INSERT INTO conflicts(object_id,reason,payload) VALUES(?,?,?)',(oid,'Однакова адреса; автоматичне злиття заборонене',json.dumps({'candidate_id':candidate['id'],'address':x['address']},ensure_ascii=False)));stats['conflicts']+=1
-   c.execute('UPDATE objects SET checked=? WHERE id=?',(now(),oid))
    if old and c.execute('SELECT 1 FROM versions WHERE document_id=? AND hash=?',(old['id'],h)).fetchone():stats['unchanged']+=1;continue
+   c.execute('UPDATE objects SET checked=? WHERE id=?',(now(),oid))
    if not old:
     did=c.execute('INSERT INTO documents(source,official_id,object_id) VALUES(?,?,?)',(source,x['document_id'],oid)).lastrowid;stats['documents']+=1
    else:did=old['id']

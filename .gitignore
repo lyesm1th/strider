@@ -26,3 +26,5 @@ cloud.json
 /updates/
 *.exe
 *.dpapi
+
+/reports/

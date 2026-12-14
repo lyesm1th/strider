@@ -9,6 +9,7 @@ from pathlib import Path
 
 REGIONS = tuple(s.strip() for s in """Вінницька|Волинська|Дніпропетровська|Донецька|Житомирська|Закарпатська|Запорізька|Івано-Франківська|Київська|Кіровоградська|Луганська|Львівська|Миколаївська|Одеська|Полтавська|Рівненська|Сумська|Тернопільська|Харківська|Херсонська|Хмельницька|Черкаська|Чернівецька|Чернігівська|м. Київ|АР Крим|м. Севастополь""".split('|'))
 CATALOG = 'https://data.gov.ua/dataset/5255ea7e-6f94-41e4-86eb-ad578aea853c/resource/f33311fa-dc3f-4398-a3f1-88e7d20c8e2b'
+HISTORY = ((20,'2023-01-01','2023-12-31'),(38,'2024-01-01','2025-01-01'),(53,'2025-01-01','2025-12-31'))
 MAP = 'https://e-construction.gov.ua/map/main'
 MAX_ZIP = 250 * 1024**2
 MAX_JSON = 2 * 1024**3
@@ -161,7 +162,20 @@ def process(c,path,regions=(),since='',progress=None):
     if not total['scanned']:raise ValueError('Порожній архів; не вважаємо успіхом')
     return total
 
-def archive(cache):
+def archive_filename_period(url):
+    """Label the period stated by the source, not coverage or download time."""
+    from datetime import date
+    from urllib.parse import urlsplit
+    name=urlsplit(url).path.rsplit('/',1)[-1]
+    match=re.fullmatch(r'public_data_(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})\.zip',name)
+    if match:
+        try:
+            start,end=map(date.fromisoformat,match.groups())
+            if start<=end:return {'from':start.isoformat(),'to':end.isoformat()}
+        except ValueError:pass
+    return None
+
+def archive(cache, historical=None):
     from html.parser import HTMLParser
     from urllib.request import Request, build_opener, HTTPRedirectHandler
     from urllib.parse import urlsplit, urljoin
@@ -185,20 +199,29 @@ def archive(cache):
                 if '/resource/f33311fa-dc3f-4398-a3f1-88e7d20c8e2b/download/' in p and re.fullmatch(r'public_data_[0-9_-]+\.zip',p.rsplit('/',1)[-1]):
                     self.current=permitted(url)
     cache=Path(cache);cache.mkdir(parents=True,exist_ok=True)
-    with get(CATALOG) as page:
-        data=page.read(4*1024**2+1)
-    if len(data)>4*1024**2:raise ValueError('Сторінка ресурсу завелика')
-    links=Links();links.feed(data.decode('utf-8'))
-    if not links.current:raise ValueError('Не знайдено поточний файл ресурсу ЄДЕССБ')
-    dest=cache/'edessb-current.zip';meta=cache/'edessb-current.json'
+    if historical:
+        if historical not in HISTORY:raise ValueError('Невідома архівна версія')
+        revision,first,last=historical
+        url=f'{CATALOG}/versions/{revision}/download'
+        period={'from':first,'to':last}
+        stem=f'edessb-historical-{revision}'
+    else:
+        with get(CATALOG) as page:
+            data=page.read(4*1024**2+1)
+        if len(data)>4*1024**2:raise ValueError('Сторінка ресурсу завелика')
+        links=Links();links.feed(data.decode('utf-8'))
+        if not links.current:raise ValueError('Не знайдено поточний файл ресурсу ЄДЕССБ')
+        url=links.current;period=archive_filename_period(url)
+        stem='edessb-current'
+    dest=cache/(stem+'.zip');meta=cache/(stem+'.json')
     try:m=json.loads(meta.read_text(encoding='utf-8'))
     except (ValueError,OSError):m={}
-    if dest.is_file() and m.get('url')==links.current and m.get('size')==dest.stat().st_size and time.time()-dest.stat().st_mtime<86400:
-        return dest,m['sha']
-    tmp=cache/'edessb-download.tmp'
+    if dest.is_file() and m.get('url')==url and m.get('size')==dest.stat().st_size and m.get('sha') and (historical or time.time()-dest.stat().st_mtime<86400):
+        return dest,m['sha'],period
+    tmp=cache/(stem+'.tmp')
     try:
         h=hashlib.sha256();n=0
-        with get(links.current) as r,tmp.open('wb') as out:
+        with get(url) as r,tmp.open('wb') as out:
             expected=r.headers.get('Content-Length')
             while chunk:=r.read(1024**2):
                 n+=len(chunk)
@@ -207,7 +230,9 @@ def archive(cache):
             if expected and n!=int(expected):raise ValueError('Архів завантажено не повністю')
         with zipfile.ZipFile(tmp) as z:
             if not z.infolist():raise ValueError('Порожній ZIP')
+            if historical and z.namelist()!=[f'public_data_{first}_{last}.json']:
+                raise ValueError('Назва історичного файлу не відповідає перевіреному періоду')
         os.replace(tmp,dest)
-        meta.write_text(json.dumps({'url':links.current,'size':n,'sha':h.hexdigest()}),encoding='utf-8')
-        return dest,h.hexdigest()
+        meta.write_text(json.dumps({'url':url,'size':n,'sha':h.hexdigest()}),encoding='utf-8')
+        return dest,h.hexdigest(),period
     finally:tmp.unlink(missing_ok=True)

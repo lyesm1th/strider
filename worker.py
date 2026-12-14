@@ -66,16 +66,68 @@ def run_source(c,name,config):
   except Exception as e:
    c.rollback();c.execute('INSERT INTO imports(source,started,finished,status,stats) VALUES(?,?,?,?,?)',(name,now(),now(),'failed',json.dumps({'error':type(e).__name__,'reason':str(e)[:300]},ensure_ascii=False)));c.commit()
 
-def registry_tick(c,auto):
- from edessb import archive,process
+def reports_dir():
+ return Path(os.environ.get('STRIDER_REPORTS',str(DB.parent/'reports')))
+
+def national_status(c):
+ row=c.execute('SELECT * FROM national_reports ORDER BY completed DESC,run_id DESC LIMIT 1').fetchone()
+ last=dict(row) if row else None
+ if last:last['period']=json.loads(last['period'] or 'null')
+ due_before=dt.datetime.now(dt.timezone.utc)
+ due=dt.datetime.fromisoformat(last['completed'])+dt.timedelta(days=30) if last else None
+ import math
+ return {'last':last,'due':due.isoformat() if due else None,'days_left':max(0,math.ceil((due-due_before).total_seconds()/86400)) if due else 0}
+
+def make_report(c, jid, sha, period, coverage):
+ # Append an immutable baseline or delta; each object appears in one report.
+ import gzip
+ directory=reports_dir()
+ directory.mkdir(parents=True,exist_ok=True)
+ stamp=now()
+ month=kyiv_month(stamp)
+ name='strider-ukraine-'+month+'-'+str(jid)+'.jsonl.gz'
+ dest=directory/name
+ tmp=dest.with_suffix('.tmp')
+ c.execute('BEGIN IMMEDIATE')
+ try:
+  cur=c.execute('''SELECT id,official_id,title,address,region,locality,category,work_type,consequence,lat,lon,created,added_month
+   FROM objects o WHERE source='edessb' AND merged_into IS NULL
+   AND NOT EXISTS(SELECT 1 FROM national_report_objects m WHERE m.object_id=o.id)
+   ORDER BY id''')
+  count=0
+  c.execute('INSERT INTO national_reports VALUES(?,?,?,?,?,?,?)',(jid,stamp,month,name,sha,0,json.dumps(period)))
+  with gzip.open(tmp,'wt',encoding='utf-8',newline='\n') as out:
+   def line(row):out.write(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n')
+   line({'schema':'strider/ukraine-v1','run_id':jid,'month':month,'generated':stamp,
+    'archive_sha256':sha,'archive_period':period,'source_periods':coverage,'scope':'UA'})
+   for row in cur:
+    obj=dict(row); oid=obj.pop('id')
+    obj['documents']=[json.loads(d[0]) for d in c.execute(
+        "SELECT v.payload FROM documents d JOIN versions v ON v.document_id=d.id AND v.hash=d.current_hash WHERE d.object_id=? AND d.source='edessb' ORDER BY d.id",(oid,))]
+    line(obj)
+    c.execute('INSERT INTO national_report_objects VALUES(?,?)',(oid,jid))
+    count+=1
+  c.execute('UPDATE national_reports SET count=? WHERE run_id=?',(count,jid))
+  os.replace(tmp,dest)
+  c.commit()
+  return {'month':month,'filename':name,'count':count,'completed':stamp}
+ except Exception:
+  c.rollback()
+  dest.unlink(missing_ok=True)
+  raise
+ finally:
+  tmp.unlink(missing_ok=True)
+
+def registry_tick(c,auto,*,history=True):
+ from edessb import HISTORY,archive,process
  with lock('registry:edessb'):
   # Only one worker owns this lock, including across launcher restarts.
   c.execute("UPDATE registry_runs SET state='queued',updated=? WHERE state='running'",(now(),));c.commit()
   job=c.execute("SELECT * FROM registry_runs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
   if not job and auto:
-   last=c.execute("SELECT updated,state FROM registry_runs WHERE auto=1 ORDER BY id DESC LIMIT 1").fetchone()
-   delay=24 if last and last['state']=='done' else 1
-   if not last or dt.datetime.fromisoformat(last['updated'])+dt.timedelta(hours=delay)<=dt.datetime.now(dt.timezone.utc):
+   last=c.execute("SELECT updated,state FROM registry_runs WHERE regions='[]' ORDER BY id DESC LIMIT 1").fetchone()
+   retry_ready=not last or last['state']!='failed' or dt.datetime.fromisoformat(last['updated'])+dt.timedelta(hours=1)<=dt.datetime.now(dt.timezone.utc)
+   if not national_status(c)['days_left'] and retry_ready:
     cursor=c.execute("INSERT INTO registry_runs(regions,state,requested,updated,auto) VALUES('[]','queued',?,?,1)",(now(),now()))
     c.commit()
     job=c.execute('SELECT * FROM registry_runs WHERE id=?',(cursor.lastrowid,)).fetchone()
@@ -85,14 +137,39 @@ def registry_tick(c,auto):
    c.execute('UPDATE registry_runs SET state=?,updated=?,stats=?,error=? WHERE id=?',(state,now(),json.dumps(stats) if stats is not None else None,error,jid));c.commit()
   try:
    write('running',{'phase':'Завантаження офіційного архіву'})
-   path,sha=archive(DB.parent.parent/'cache' if DB.parent.name=='database' else DB.parent/'cache')
+   prev_report=c.execute('SELECT * FROM national_reports WHERE run_id=?',(jid,)).fetchone()
+   if prev_report:
+    write('done',{'cached':True,'archive_period':json.loads(prev_report['period']),'report':dict(prev_report)});return
+   cache=DB.parent.parent/'cache' if DB.parent.name=='database' else DB.parent/'cache'
+   coverage=[]
+   if scope=='[]' and history:
+    for entry in HISTORY:
+     scope_key='history:'+str(entry[0])
+     archived=c.execute('SELECT checksum FROM registry_snapshots WHERE scope=?',(scope_key,)).fetchone()
+     bounds={'from':entry[1],'to':entry[2]}
+     if not archived:
+      write('running',{'phase':'Історичний архів '+entry[1][:4]})
+      previous,checksum,bounds=archive(cache,entry)
+      info=process(c,previous,progress=lambda p:write('running',p|{'phase':'Історичний архів '+entry[1][:4]+' · '+str(p['scanned'])+' записів'}))
+      if not info['matched']:raise ValueError('Історичний архів не містить сумісних записів')
+      c.execute('INSERT INTO registry_snapshots VALUES(?,?)',(scope_key,checksum));c.commit()
+     else:checksum=archived[0]
+     coverage.append(bounds|{'sha256':checksum})
+   path,sha,period=archive(cache)
+   if period:coverage.append(period|{'sha256':sha})
    old=c.execute('SELECT checksum FROM registry_snapshots WHERE scope=?',(scope,)).fetchone()
    all_regions=c.execute("SELECT checksum FROM registry_snapshots WHERE scope='[]'").fetchone()
-   if (old and old[0]==sha) or (all_regions and all_regions[0]==sha):
-    write('done',{'cached':True});return
-   stats=process(c,path,tuple(json.loads(scope)),progress=lambda p:write('running',p))
+   cached=(old and old[0]==sha) or (all_regions and all_regions[0]==sha)
+   stats={'cached':True} if cached else process(c,path,tuple(json.loads(scope)),progress=lambda p:write('running',p))
    c.execute('INSERT OR REPLACE INTO registry_snapshots VALUES(?,?)',(scope,sha));c.commit()
-   write('done',stats)
+   if scope=='[]':
+    write('running',{'phase':'Збереження загальноукраїнського звіту'})
+    if not cached and not stats['matched']:raise ValueError('Поточний архів не містить сумісних записів')
+    stats['report']=make_report(c,jid,sha,period,coverage)
+   write('done',{**stats,'archive_period':period})
+   from edessb_details import requeue_requested
+   try:requeue_requested(c)
+   except sqlite3.Error:c.rollback()
   except Exception as e:
    c.rollback()
    from urllib.error import HTTPError,URLError
@@ -105,6 +182,10 @@ def main():
   conf=json.loads(Path(a.config).read_text(encoding='utf-8')) if Path(a.config).exists() else {}
   try:registry_tick(c,conf.get("edessb_registry",{}).get("enabled",True))
   except RuntimeError:pass
+  from edessb_details import regional_tick
+  try:
+   with lock('registry:business-contacts'):regional_tick(c)
+  except (RuntimeError,sqlite3.Error):c.rollback()
   for name,cfg in conf.items():
    if name=="edessb_registry":continue
    c.execute('INSERT INTO sources(name,url,interval_hours,enabled) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET url=excluded.url,interval_hours=excluded.interval_hours,enabled=excluded.enabled',(name,cfg['url'],max(1,int(cfg.get('interval_hours',24))),int(bool(cfg.get('enabled')))));c.commit()

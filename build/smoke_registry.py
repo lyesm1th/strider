@@ -6,7 +6,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from core import connect,init
 from edessb import archive,process
 with TemporaryDirectory() as d:
-    path,_=archive(Path(d)/'cache') if len(sys.argv)==1 else (Path(sys.argv[1]),None)
+    path,_,_=archive(Path(d)/'cache') if len(sys.argv)==1 else (Path(sys.argv[1]),None,None)
     c=connect(Path(d)/'db.sqlite3');init(c)
     region=('Волинська',)
     a=process(c,path,region,'2026-10-15')

@@ -22,6 +22,11 @@ def query(c,p,user):
    clauses.append('('+' OR '.join(parts)+')')
   v=vals('exclude_'+k)
   if v:add(f'({expr} IS NULL OR {expr} NOT IN ('+','.join('?' for i in v)+'))',*v)
+ if vals('priority'):add('o.priority=1')
+ months=vals('added_month')
+ if months:
+  if len(months)>120 or any(not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])',m) for m in months):raise ValueError('Невірний місяць додавання')
+  add('o.added_month IN ('+','.join('?' for _ in months)+')',*months)
  if vals('q'):
   q='%'+norm(vals('q')[0])+'%';add("(norm(coalesce(o.title,'')||' '||coalesce(o.address,'')||' '||coalesce(o.locality,'')) LIKE ? OR EXISTS(SELECT 1 FROM documents d WHERE d.object_id=o.id AND norm(d.number) LIKE ?) OR EXISTS(SELECT 1 FROM documents d JOIN participants p ON p.document_id=d.id LEFT JOIN companies co ON co.id=p.company_id WHERE d.object_id=o.id AND norm(p.name||' '||coalesce(co.code,'')) LIKE ?))",q,q,q)
  for k in ['start_date','changed','next_action']:
@@ -39,6 +44,7 @@ def query(c,p,user):
  if vals('unknown_date'):add('NOT EXISTS(SELECT 1 FROM documents d WHERE d.object_id=o.id AND d.issued IS NOT NULL)')
  if vals('queue'):
   q=vals('queue')[0]
+  if q=='priority':add('o.priority=1')
   if q=='new':add("o.status='Новий'")
   if q=='mine':add("o.owner=? AND o.status IN ('В роботі','Чекаємо')",user['id'])
   if q=='today':add('o.next_action=?',today())
@@ -49,7 +55,7 @@ def query(c,p,user):
   if len(a)!=4:raise ValueError('Невірні межі карти')
   add('coalesce(o.manual_lat,o.lat) BETWEEN ? AND ? AND coalesce(o.manual_lon,o.lon) BETWEEN ? AND ?',a[0],a[2],a[1],a[3])
  base=' FROM objects o LEFT JOIN users u ON u.id=o.owner WHERE '+(' AND '.join(clauses) or '1=1')
- order={'issued':'issued DESC NULLS LAST','changed':'o.changed DESC NULLS LAST','next':'o.next_action ASC NULLS LAST','name':'o.title COLLATE NOCASE'}.get((vals('sort') or ['issued'])[0],'issued DESC NULLS LAST')
+ order={'added':'o.created DESC NULLS LAST','priority':'o.priority DESC,o.created DESC NULLS LAST','issued':'issued DESC NULLS LAST','changed':'o.changed DESC NULLS LAST','next':'o.next_action ASC NULLS LAST','name':'o.title COLLATE NOCASE'}.get((vals('sort') or ['issued'])[0],'issued DESC NULLS LAST')
  select="SELECT o.*,u.name AS owner_name,(SELECT max(issued) FROM documents WHERE object_id=o.id) AS issued,coalesce(o.manual_lat,o.lat) AS map_lat,coalesce(o.manual_lon,o.lon) AS map_lon"
  return base,args,select,order+',o.id'
 
@@ -64,7 +70,7 @@ def map_results(c,p,user):
  base,a,_,_=query(c,p,user)
  # Inclusive outer boundaries; max-edge points belong to the last cell.
  cte=f"""WITH visible AS (
-   SELECT o.id,o.title,o.status,{LAT} AS lat,{LON} AS lon,
+   SELECT o.id,o.title,o.status,o.priority,{LAT} AS lat,{LON} AS lon,
     min({MAP_COLS-1},max(0,cast(({LON}-?)*{MAP_COLS}/? AS integer))) AS gx,
     min({MAP_ROWS-1},max(0,cast(({LAT}-?)*{MAP_ROWS}/? AS integer))) AS gy
    {base} AND {LAT} BETWEEN ? AND ? AND {LON} BETWEEN ? AND ?
@@ -76,12 +82,12 @@ def map_results(c,p,user):
   if not (0<=x<MAP_COLS and 0<=y<MAP_ROWS):raise ValueError('Невірна група карти')
   cursor=max(0,int((p.get('after') or ['0'])[0]))
   if cursor>2**63-1:raise ValueError('Невірна сторінка групи')
-  rows=[dict(r) for r in c.execute(cte+'SELECT id,title,status FROM visible WHERE gx=? AND gy=? AND id>? ORDER BY id LIMIT 51',(*args,x,y,cursor))]
+  rows=[dict(r) for r in c.execute(cte+'SELECT id,title,status,priority FROM visible WHERE gx=? AND gy=? AND id>? ORDER BY id LIMIT 51',(*args,x,y,cursor))]
   return {'items':rows[:50],'next':rows[49]['id'] if len(rows)>50 else None}
  groups=[dict(r) for r in c.execute(cte+'''SELECT gx,gy,count(*) AS size,avg(lat) AS lat,avg(lon) AS lon,
     CASE WHEN count(*)=1 THEN max(id) END AS id,
     CASE WHEN count(*)=1 THEN max(title) END AS title,
-    CASE WHEN count(*)=1 THEN max(status) END AS status
+    CASE WHEN count(*)=1 THEN max(status) END AS status, sum(priority) AS priority
     FROM visible GROUP BY gx,gy ORDER BY gy,gx''',args)]
  return {'groups':groups,'mapped':sum(g['size'] for g in groups)}
 
@@ -102,7 +108,10 @@ def update(c,oid,u,b):
  if o['revision']!=b.get('revision'):raise RuntimeError('Картку змінив колега. Оновіть її перед збереженням.')
  if u['role']=='manager' and o['owner'] not in (None,u['id']):raise PermissionError('Картка іншого менеджера')
  fields={};action=b.get('action')
- if action=='take':fields={'owner':u['id'],'status':'В роботі'}
+ if action=='priority':
+  if not isinstance(b.get('priority'),bool):raise ValueError('Невірний пріоритет')
+  fields={'priority':int(b['priority'])}
+ elif action=='take':fields={'owner':u['id'],'status':'В роботі'}
  elif action=='note':
   text=str(b.get('text','')).strip()
   if not text:raise ValueError('Введіть примітку')
@@ -187,6 +196,46 @@ class Handler(BaseHTTPRequestHandler):
    if path=='/api/logout' and post:
     token=SimpleCookie(self.headers.get('Cookie',''))['sid'].value;c.execute('DELETE FROM sessions WHERE token=?',(token,));c.commit();return self.send(200,{'ok':True},headers={'Set-Cookie':'sid=; Max-Age=0; Path=/'})
    if path=='/api/me':return self.send(200,dict(u)|{'demo':os.environ.get('STRIDER_DEMO')=='1','today':today()})
+   if path=='/api/national':
+    from worker import national_status
+    state=national_status(c)
+    if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})
+    if post:
+     self.body()
+     c.execute('BEGIN IMMEDIATE')
+     pending=c.execute("SELECT id FROM registry_runs WHERE regions='[]' AND state IN ('queued','running') ORDER BY id DESC LIMIT 1").fetchone()
+     if not pending:
+      c.execute("INSERT INTO registry_runs(regions,state,requested,updated) VALUES('[]','queued',?,?)",(now(),now()))
+     c.commit()
+    job=c.execute("SELECT * FROM registry_runs WHERE regions='[]' ORDER BY id DESC LIMIT 1").fetchone()
+    state['job']=dict(job)|{'stats':json.loads(job['stats'] or '{}')} if job else None
+    rows=c.execute('SELECT run_id,month,filename,count,completed FROM national_reports ORDER BY completed DESC,run_id DESC')
+    state['reports']=[dict(r) for r in rows]
+    return self.send(200,state)
+   if path.startswith('/api/national-report/') and not post:
+    from worker import reports_dir
+    raw_id=path.rsplit('/',1)[-1]
+    if not re.fullmatch(r'[0-9]{1,10}',raw_id):raise ValueError('Невірний звіт')
+    r=c.execute('SELECT filename FROM national_reports WHERE run_id=?',(int(raw_id),)).fetchone()
+    if not r or not re.fullmatch(r'strider-ukraine-[0-9]{4}-[0-9]{2}-[0-9]+\.jsonl\.gz',r[0]):
+     return self.send(404,{'error':'Звіт не знайдено'})
+    file=reports_dir()/r[0]
+    if not file.is_file() or file.is_symlink():return self.send(404,{'error':'Файл звіту відсутній у reports'})
+    from shutil import copyfileobj
+    with file.open('rb') as fp:
+     self.send_response(200)
+     self.send_header('Content-Type','application/gzip')
+     self.send_header('Content-Length',str(os.fstat(fp.fileno()).st_size))
+     self.send_header('Content-Disposition','attachment; filename="'+r[0]+'"')
+     self.send_header('Cache-Control','no-store')
+     self.send_header('X-Content-Type-Options','nosniff')
+     self.end_headers();copyfileobj(fp,self.wfile)
+    return
+   if path=='/api/regional-contacts':
+    from edessb_details import enqueue_regions,regional_status
+    if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})
+    regions=self.body().get('regions') if post else qs.get('region',[])
+    return self.send(200,enqueue_regions(c,regions) if post else regional_status(c,regions))
    if path=='/api/registry':
     if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})
     if post:
@@ -211,9 +260,9 @@ class Handler(BaseHTTPRequestHandler):
     total=c.execute('SELECT count(*)'+base,a).fetchone()[0];missing=c.execute('SELECT count(*)'+base+' AND ('+LAT+' IS NULL OR '+LON+' IS NULL)',a).fetchone()[0]
     page=max(1,int(qs.get('page',['1'])[0]))
     items=[dict(r) for r in c.execute(sel+base+' ORDER BY '+order+' LIMIT 30 OFFSET ?',(*a,(page-1)*30))]
-    return self.send(200,{'items':items,'total':total,'missing':missing,'page':page})
+    return self.send(200,{'items':items,'total':total,'missing':missing,'page':page,'months':[r[0] for r in c.execute('SELECT DISTINCT added_month FROM objects WHERE added_month IS NOT NULL ORDER BY added_month DESC')]})
    if path=='/api/options':
-    out={k:[r[0] for r in c.execute(f'SELECT DISTINCT {k} FROM objects WHERE {k} IS NOT NULL ORDER BY {k}')] for k in ('region','locality','category','work_type','consequence','source')};out['category']=sorted(set(out['category']+[r[0] for r in c.execute("SELECT value FROM dictionaries WHERE kind='category'")]));out['type']=[r[0] for r in c.execute('SELECT DISTINCT type FROM documents WHERE type IS NOT NULL ORDER BY type')];out['state']=[r[0] for r in c.execute('SELECT DISTINCT state FROM documents WHERE state IS NOT NULL ORDER BY state')];out['users']=[dict(r) for r in c.execute('SELECT id,name FROM users')];out['region']=sorted(set(out['region'])|set(REGIONS));out['registryRegions']=REGIONS;out['stage']=STAGES;out['status']=STATES;return self.send(200,out)
+    out={k:[r[0] for r in c.execute(f'SELECT DISTINCT {k} FROM objects WHERE {k} IS NOT NULL ORDER BY {k}')] for k in ('region','locality','category','work_type','consequence','source')};out['category']=sorted(set(out['category']+[r[0] for r in c.execute("SELECT value FROM dictionaries WHERE kind='category'")]));out['type']=[r[0] for r in c.execute('SELECT DISTINCT type FROM documents WHERE type IS NOT NULL ORDER BY type')];out['state']=[r[0] for r in c.execute('SELECT DISTINCT state FROM documents WHERE state IS NOT NULL ORDER BY state')];out['users']=[dict(r) for r in c.execute('SELECT id,name FROM users')];out['region']=sorted(set(out['region'])|set(REGIONS));out['registryRegions']=REGIONS;out['added_month']=[r[0] for r in c.execute('SELECT DISTINCT added_month FROM objects WHERE added_month IS NOT NULL ORDER BY added_month DESC')];out['stage']=STAGES;out['status']=STATES;return self.send(200,out)
    if path.startswith('/api/permit-card/'):
     ident=int(path.rsplit('/',1)[1])
     d=c.execute("SELECT * FROM documents WHERE id=? AND source='edessb'",(ident,)).fetchone()

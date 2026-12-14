@@ -244,7 +244,7 @@ class Window:
 
     def cloud_status(self, state):
         state = state or {}
-        status = {'verified': 'Хмарна копія підтверджена (HEAD)', 'not_configured': 'Хмара не налаштована', 'sync_folder_unverified': 'Скопійовано у папку; хмара не підтверджена', 'error': 'Помилка хмарної копії', 'pending': 'Очікує завантаження'}.get(state.get('cloud_status'), 'Очікування')
+        status = {'verified': 'Хмарна копія підтверджена (HEAD)', 'not_configured': 'Хмара не налаштована', 'sync_folder_unverified': 'Скопійовано у папку; хмара не підтверджена', 'error': 'Помилка хмарної копії', 'pending': 'Очікує завантаження', 'large_db_paused': 'База понад 512 МіБ · автокопії призупинено; ручна копія доступна'}.get(state.get('cloud_status'), 'Очікування')
         receipt = state.get('cloud_receipt', {})
         self.cloud.set('Резервування: ' + status + '\nЛокальна копія: ' + str(state.get('local_utc', '—'))[:19] + ' UTC · Хмара: ' + str(receipt.get('verified_utc', '—'))[:19] + (' UTC' if receipt.get('verified_utc') else '') + (' · ' + state['error'][:100] if state.get('error') else ''))
 

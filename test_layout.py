@@ -10,7 +10,7 @@ class LayoutTest(unittest.TestCase):
     def test_clean_install_is_structured(self):
         with tempfile.TemporaryDirectory() as td:
             root=install(Path(td)/'Strider', SOURCE)
-            self.assertEqual({p.name for p in root.iterdir()}, {'app','launcher','config','state','data','backups','logs','updates','runtime'})
+            self.assertEqual({p.name for p in root.iterdir()}, {'app','launcher','config','state','data','backups','logs','updates','runtime','reports'})
             self.assertEqual(Runtime(root).db, root/'data'/'database'/'real.sqlite3')
             src=Runtime(root).folder()
             self.assertTrue((src/'app.py').is_file())

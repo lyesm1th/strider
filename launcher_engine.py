@@ -43,7 +43,7 @@ def copy_release(src,dst):
 
 def install(root,src,repo=DEFAULT_REPO):
     root=Path(root).resolve(); src=Path(src).resolve()
-    for folder in ('app/versions','launcher','config','state','data','data/database','data/imports','data/exports','data/documents','data/cache','backups/scheduled','backups/pre-update','backups/restore-test','backups/legacy-layout','logs','updates','runtime'):
+    for folder in ('app/versions','launcher','config','state','data','data/database','data/imports','data/exports','data/documents','data/cache','reports','backups/scheduled','backups/pre-update','backups/restore-test','backups/legacy-layout','logs','updates','runtime'):
         (root/folder).mkdir(parents=True,exist_ok=True)
     if not (root/'state'/'current.json').exists():
         seed_id=release_id('seed-'+read_json(src/'version.json')['version'])
@@ -235,7 +235,7 @@ class Runtime:
     @property
     def db(self): return database_path(self.root)
     def env(self):
-        env=os.environ.copy();env['STRIDER_DB']=str(self.db);env['STRIDER_DEMO_DB']=str(database_path(self.root,True));env['PYTHONUTF8']='1';env.pop('STRIDER_DEMO',None);return env
+        env=os.environ.copy();env['STRIDER_DB']=str(self.db);env['STRIDER_REPORTS']=str(self.root/'reports');env['STRIDER_DEMO_DB']=str(database_path(self.root,True));env['PYTHONUTF8']='1';env.pop('STRIDER_DEMO',None);return env
     def spawn(self,args,release,log,extra_env=None):
         env=self.env();env.update(extra_env or {})
         with (self.root/'logs'/log).open('ab') as f:

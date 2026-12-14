@@ -300,6 +300,18 @@ def run_once(root, force=False, s3=None):
     state = dict(read_json(status_path, {}))
     mode = cfg.get('provider', 'none')
     now = time.time()
+    # A nationwide import is reconstructible and can add gigabytes. Never
+    # start copying every intermediate batch implicitly, locally or to R2.
+    db=database_path(root)
+    footprint=0
+    for part in (db,Path(str(db)+'-wal')):
+        try:footprint+=part.stat().st_size
+        except FileNotFoundError:pass
+    if not force and footprint > 512*1024**2:
+        state['cloud_status']='large_db_paused'
+        state['error']=None
+        atomic_json(status_path,state)
+        return state
     if not force and state.get('retry_after', 0) > now:
         return state
     try:
