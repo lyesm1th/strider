@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 REPO='lyesm1th/strider'
-META=f'https://api.github.com/repos/{REPO}/releases/latest'
+LATEST=f'https://github.com/{REPO}/releases/latest'
 APP='Strider-App.zip'
 SUM='Strider-App.sha256'
 MAX_BYTES=32*1024**2
@@ -24,7 +24,7 @@ def version(value):
         raise ValueError('Некоректний номер версії')
     return tuple(map(int,value.split('.')))
 
-def request(url,limit):
+def request(url,limit,*,final=False):
     def validate(s):
         p=urlsplit(s)
         if p.scheme!='https' or p.netloc not in ALLOWED_HOSTS:raise ValueError('Недозволене джерело оновлення')
@@ -35,7 +35,8 @@ def request(url,limit):
     validate(url)
     try:
         with urllib.request.build_opener(Redirect()).open(
-                urllib.request.Request(url,headers={'User-Agent':'Strider-Updater','Accept':'application/vnd.github+json' if url==META else '*/*'}),timeout=30) as r:
+                urllib.request.Request(url,headers={'User-Agent':'Strider-Updater','Accept':'*/*'}),timeout=30) as r:
+            if final:return r.geturl()
             data=r.read(limit+1)
             if len(data)>limit:raise ValueError('Файл оновлення перевищує ліміт')
             return data
@@ -45,40 +46,36 @@ def request(url,limit):
         raise RuntimeError('GitHub: HTTP '+str(e.code)) from None
 
 class PublicReleaseSource:
-    def __init__(self,root,reader=None):
+    def __init__(self,root,reader=None,resolver=None):
         self.root=Path(root)
         self.reader=reader or request
+        self.resolver=resolver or (lambda:request(LATEST,0,final=True))
         self.meta=None
 
     def fetch(self,current_version):
         self.meta=None
-        rel=json.loads(self.reader(META,1024**2))
-        if rel.get('draft') or rel.get('prerelease'):raise ValueError('Не опубліковано стабільної збірки')
-        tag=rel.get('tag_name','')
-        if not isinstance(tag,str) or not tag.startswith('v'):raise ValueError('Некоректний тег Strider')
+        # Use the public website redirect rather than the anonymous REST quota.
+        url=self.resolver()
+        expected=f'https://github.com/{REPO}/releases/tag/'
+        if not isinstance(url,str) or not url.startswith(expected):raise ValueError('Не знайдено публічного стабільного релізу Strider')
+        tag=url[len(expected):]
+        if not tag.startswith('v'):raise ValueError('Некоректний тег Strider')
         published=tag[1:]
         if version(published)<=version(current_version):return None
         base=f'https://github.com/{REPO}/releases/download/{tag}/'
-        wanted={x['name']:x for x in rel.get('assets',[]) if x.get('name') in (APP,SUM)}
-        for name in (APP,SUM):
-            if name not in wanted or wanted[name].get('browser_download_url')!=base+name:
-                raise ValueError('У релізі немає потрібного пакета Strider')
         raw=self.reader(base+SUM,4096).decode('ascii').strip()
         check=re.fullmatch(r'([0-9a-f]{64})[ \t]+\*?Strider-App\.zip',raw,re.I)
-        size=wanted[APP].get('size')
-        if not check or type(size) is not int or not 0<size<=MAX_BYTES:raise ValueError('Некоректна контрольна сума або розмір')
+        if not check:raise ValueError('Некоректна контрольна сума пакета')
         sha=check[1].lower()
-        digest=wanted[APP].get('digest')
-        if digest is not None and digest!='sha256:'+sha:raise ValueError('GitHub і файл контрольної суми не збігаються')
-        self.meta=(published,base+APP,size,sha)
+        self.meta=(published,base+APP,sha)
         return sha
 
     def stage(self,sha,validator=None):
         from launcher_engine import runtime_allowed,validate_release
-        if not self.meta or self.meta[3]!=sha:raise ValueError('Версію оновлення не перевірено')
-        v,url,size,_=self.meta
-        raw=self.reader(url,size)
-        if len(raw)!=size or hashlib.sha256(raw).hexdigest()!=sha:raise ValueError('Контрольна сума пакета не збігається')
+        if not self.meta or self.meta[2]!=sha:raise ValueError('Версію оновлення не перевірено')
+        v,url,_=self.meta
+        raw=self.reader(url,MAX_BYTES)
+        if len(raw)>MAX_BYTES or hashlib.sha256(raw).hexdigest()!=sha:raise ValueError('Контрольна сума пакета не збігається')
         dest=self.root/'app'/'versions'/sha
         tmp=dest.with_name(sha+'.'+uuid.uuid4().hex+'.tmp')
         tmp.mkdir(parents=True)

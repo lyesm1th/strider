@@ -1,1 +1,1 @@
-{"version":"0.3.7","channel":"stable","description":"Public GitHub Releases updater without a token"}
+{"version":"0.3.8","channel":"stable","description":"Public release updater independent of GitHub API quotas"}
