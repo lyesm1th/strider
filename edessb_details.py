@@ -131,6 +131,7 @@ def _init(c):
               version TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
               due TEXT NOT NULL, phones INTEGER NOT NULL DEFAULT 0, error TEXT)""")
     c.execute("CREATE INDEX IF NOT EXISTS regional_lookups_due ON regional_lookups(state,due)")
+    c.execute("CREATE INDEX IF NOT EXISTS regional_lookups_document ON regional_lookups(document_id)")
     c.execute("CREATE TABLE IF NOT EXISTS regional_lookup_clock(id INTEGER PRIMARY KEY CHECK(id=1), due TEXT NOT NULL)")
     c.execute("CREATE TABLE IF NOT EXISTS regional_requested(region TEXT PRIMARY KEY)")
 
@@ -146,7 +147,7 @@ def regional_status(c, regions):
     out.update(regions=regions, retry_at=None, error=None)
     if regions:
         scope = _scope(regions)
-        joined = f'FROM regional_lookups j JOIN documents d ON d.id=j.document_id JOIN objects o ON o.id=d.object_id WHERE {scope} AND o.merged_into IS NULL AND o.archived=0'
+        joined = f'FROM objects o INDEXED BY idx_objects_region CROSS JOIN documents d ON d.object_id=o.id CROSS JOIN regional_lookups j ON j.document_id=d.id WHERE {scope} AND o.merged_into IS NULL AND o.archived=0'
         for state,n,p in c.execute('SELECT j.state,count(*),sum(j.phones) '+joined+' GROUP BY j.state',regions):
             out[state] = n
             out['phones'] += p
@@ -165,7 +166,7 @@ def enqueue_regions(c, regions):
         c.create_function('valid_regional_permit',1,lambda n:bool(n and PERMIT.fullmatch(n)))
         c.execute(f"""INSERT INTO regional_lookups(number,document_id,version,state,due)
              SELECT d.number,d.id,coalesce(d.current_hash,''),'queued',?
-             FROM documents d JOIN objects o ON o.id=d.object_id
+             FROM objects o INDEXED BY idx_objects_region CROSS JOIN documents d ON d.object_id=o.id
              WHERE {_scope(regions)} AND o.archived=0 AND o.merged_into IS NULL
              AND d.source='edessb' AND valid_regional_permit(d.number)
              AND EXISTS(SELECT 1 FROM participants p JOIN versions v ON v.id=p.version_id

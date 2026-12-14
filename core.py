@@ -58,6 +58,7 @@ def init(c):
  c.execute('UPDATE objects SET added_month=kyiv_month(created) WHERE added_month IS NULL AND created IS NOT NULL')
  c.execute('CREATE INDEX IF NOT EXISTS idx_objects_added_month ON objects(added_month)')
  c.execute('CREATE INDEX IF NOT EXISTS idx_objects_region ON objects(region)')
+ c.execute('CREATE INDEX IF NOT EXISTS idx_participants_document ON participants(document_id,version_id)')
  for category in ('Склад/логістика','Промисловість','Комерція','Житло','Інфраструктура','Інше','Невідомо'):
   c.execute('INSERT OR IGNORE INTO dictionaries VALUES(?,?)',('category',category))
  c.execute('PRAGMA user_version=3');c.commit()
