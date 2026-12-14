@@ -104,7 +104,7 @@ def fetch(number,participants):
 
 # Persistent, rate-limited business contact discovery.
 import datetime as dt
-from urllib.error import HTTPError
+from urllib.error import HTTPError,URLError
 from core import now,today
 from edessb import REGIONS
 
@@ -486,6 +486,27 @@ def sweep_schema(c):
     c.execute("CREATE TABLE IF NOT EXISTS live_schedule_anchor(id INTEGER PRIMARY KEY CHECK(id=1), started TEXT NOT NULL)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_sweep_new ON live_sweep_seen(sweep,result,number)")
 
+    area_columns={r[1] for r in c.execute('PRAGMA table_info(live_sweep_areas)')}
+    for name,decl in [('finish_state','TEXT'),('retry_due','TEXT'),('list_attempts','INTEGER NOT NULL DEFAULT 0')]:
+        if name not in area_columns:c.execute(f'ALTER TABLE live_sweep_areas ADD COLUMN {name} {decl}')
+    if 'hold_kind' not in {r[1] for r in c.execute('PRAGMA table_info(live_sweeps)')}:
+        c.execute('ALTER TABLE live_sweeps ADD COLUMN hold_kind TEXT')
+    c.execute("""CREATE TABLE IF NOT EXISTS live_sweep_issues(
+      id INTEGER PRIMARY KEY, sweep INTEGER NOT NULL REFERENCES live_sweeps(id),
+      region TEXT NOT NULL,day TEXT NOT NULL,number TEXT NOT NULL,url TEXT NOT NULL,
+      error_kind TEXT NOT NULL,error TEXT NOT NULL,state TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,retry_step INTEGER NOT NULL DEFAULT 0,due TEXT,title TEXT,address TEXT,object_id INTEGER REFERENCES objects(id),
+      stamped TEXT NOT NULL, UNIQUE(sweep,region,number))""")
+    if 'retry_step' not in {r[1] for r in c.execute('PRAGMA table_info(live_sweep_issues)')}:
+        c.execute("ALTER TABLE live_sweep_issues ADD COLUMN retry_step INTEGER NOT NULL DEFAULT 0")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_sweep_issue_area ON live_sweep_issues(sweep,region,state,id)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_sweep_issue_state ON live_sweep_issues(state,id)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_sweep_issue_record ON live_sweep_issues(region,number,id)")
+    c.execute("CREATE TABLE IF NOT EXISTS live_portal_hold(id INTEGER PRIMARY KEY CHECK(id=1),kind TEXT,until TEXT,label TEXT)")
+    if not c.execute("SELECT 1 FROM live_portal_hold WHERE id=1").fetchone():
+        c.execute("INSERT OR IGNORE INTO live_portal_hold(id) VALUES(1)")
+        c.commit()
+
 def sweep_status(c):
     sweep_schema(c)
     r=c.execute('SELECT * FROM live_sweeps ORDER BY id DESC LIMIT 1').fetchone()
@@ -493,13 +514,15 @@ def sweep_status(c):
         active=dict(r)
         active['regions']=json.loads(r['regions'])
         active['areas']=[dict(a) for a in c.execute(
-            'SELECT region,state,day,page,repeats,new,known,other,unresolved FROM live_sweep_areas WHERE sweep=? ORDER BY seq',(r['id'],))]
+            'SELECT region,state,day,page,repeats,new,known,other,unresolved,retry_due FROM live_sweep_areas WHERE sweep=? ORDER BY seq',(r['id'],))]
     else:active=None
     last=c.execute("SELECT id,first,last,completed,report_id FROM live_sweeps WHERE full=1 AND state='done' ORDER BY id DESC LIMIT 1").fetchone()
     anchor=c.execute('SELECT started FROM live_schedule_anchor WHERE id=1').fetchone()
     basis=last['completed'] if last else anchor[0] if anchor else None
     due=(dt.datetime.fromisoformat(basis)+dt.timedelta(days=30)).isoformat() if basis else None
-    return {'job':active,'last_full':dict(last) if last else None,'due':due,'today':today()}
+    hold=c.execute('SELECT kind,until,label FROM live_portal_hold WHERE id=1').fetchone()
+    active_hold=hold['kind'] and (not hold['until'] or hold['until']>now())
+    return {'job':active,'last_full':dict(last) if last else None,'due':due,'today':today(),'portal_hold':dict(hold) if active_hold else None}
 
 def sweep_request(c,regions=(),first=None,last=None,*,exhaustive=False,resume=False):
     import datetime as dt
@@ -511,7 +534,12 @@ def sweep_request(c,regions=(),first=None,last=None,*,exhaustive=False,resume=Fa
     current=c.execute("""SELECT * FROM live_sweeps WHERE state IN ('queued','running','report','paused') ORDER BY id LIMIT 1""").fetchone()
     if current:
         if current['state']=='paused' and resume:
-            c.execute("UPDATE live_sweeps SET state='queued',error=NULL,retry_after=NULL,stamped=? WHERE id=?",(now(),current['id']))
+            if current['hold_kind']=='rate_limit' and current['retry_after'] and current['retry_after']>now():
+                raise ValueError('ЄДЕССБ обмежив запити. Пауза джерела ще триває.')
+            c.execute("UPDATE live_sweeps SET state='queued',error=NULL,retry_after=NULL,hold_kind=NULL,stamped=? WHERE id=?",(now(),current['id']))
+            c.execute("UPDATE live_sweep_areas SET list_attempts=0,retry_due=NULL WHERE sweep=? AND listing IS NULL",(current['id'],))
+            if current['hold_kind']=='access':
+                c.execute('UPDATE live_portal_hold SET kind=NULL,until=NULL,label=NULL WHERE id=1')
         c.commit()
         return sweep_status(c)
     dt_last=dt.date.fromisoformat(last or today())
@@ -540,9 +568,93 @@ def sweep_request(c,regions=(),first=None,last=None,*,exhaustive=False,resume=Fa
     c.commit()
     return sweep_status(c)
 
+SWEEP_RETRY_DELAYS=(5,10,15)
+
+
+def sweep_failure(error, stamp):
+    """Classify only observed errors; server restrictions are not card timeouts."""
+    from email.utils import parsedate_to_datetime
+    if isinstance(error,HTTPError):
+        code=error.code
+        if code==403:
+            return 'access_denied','Джерело відхилило доступ (HTTP 403)',False,'access',None
+        retry_header=error.headers.get('Retry-After') if error.headers else None
+        if code==429 or (code==503 and retry_header):
+            seconds=900
+            if retry_header:
+                try:
+                    seconds=int(retry_header)
+                except ValueError:
+                    try:
+                        seconds=int((parsedate_to_datetime(retry_header)-dt.datetime.fromisoformat(stamp)).total_seconds())+1
+                    except (ValueError,TypeError,OverflowError):pass
+            try:retry=_after(stamp,max(seconds,5))
+            except OverflowError:retry=dt.datetime.max.replace(tzinfo=dt.timezone.utc).isoformat()
+            return 'rate_limit',f'Пауза за відповіддю джерела (HTTP {code})',False,'rate_limit',retry
+        if code in (408,504):
+            return 'timeout',f'Перевищено час очікування (HTTP {code})',True,None,None
+        if code in (404,410):
+            return 'not_found',f'Публічна картка недоступна (HTTP {code})',False,None,None
+        if 500<=code<=599:
+            return 'server',f'Помилка джерела (HTTP {code})',True,None,None
+        return 'http',f'Джерело відповіло HTTP {code}',False,None,None
+    reason=error.reason if isinstance(error,URLError) else error
+    if isinstance(reason,TimeoutError) or getattr(reason,'errno',None) in (60,110,10060):
+        return 'timeout','Перевищено час очікування',True,None,None
+    if isinstance(error,OSError):
+        return 'connection','Не вдалося з’єднатися з ЄДЕССБ',True,None,None
+    return 'format','Джерело не повернуло очікуваний формат',False,None,None
+
+
+def _card_probe(loader,number,url,day,region):
+    """One request. Irrelevant documents differ from unidentifiable ones."""
+    if not _official_detail_url(url):
+        return None,('identity','Не підтверджено адресу картки ЄДЕССБ',False,None,None)
+    try:
+        markup=loader(url)
+    except (OSError,ValueError) as error:
+        return None,sweep_failure(error,now())
+    try:
+        row=parse_live_permit(number,url,markup,day,day)
+    except ValueError as error:
+        kind='identity' if 'Номер' in str(error) else 'format'
+        return None,(kind,str(error)[:200],False,None,None)
+    if row and not row['region']:
+        return row,('missing_region','У картці немає підтвердженої області',False,None,None)
+    if row and row['region']!=region:
+        return row,('region_mismatch','Область картки не збігається з фільтром',False,None,None)
+    return row,None
+
+
+def _official_detail_url(url):
+    if not isinstance(url,str):return False
+    p=urlsplit(url)
+    return p.scheme=='https' and p.netloc=='e-construction.gov.ua' and not p.query and not p.fragment and bool(LIVE_DETAIL_PATH.fullmatch(p.path))
+
+
+def _store_live_card(c,row):
+    from core import ingest
+    if not row:return None,False
+    n=row['document_id']
+    previous=c.execute("SELECT object_id FROM documents WHERE source='edessb' AND official_id=?",(n,)).fetchone()
+    if previous:return previous[0],False
+    stats=ingest(c,'edessb',[row],period='Публічна картка · область')
+    obj=c.execute("SELECT object_id FROM documents WHERE source='edessb' AND official_id=?",(n,)).fetchone()
+    c.execute("INSERT OR IGNORE INTO fresh_documents VALUES('edessb',?,?)",(n,now()))
+    return obj[0] if obj else None,bool(stats['objects'] or stats['versions'])
+
+
+def _portal_hold(c,kind,retry,label):
+    c.execute("""UPDATE live_portal_hold SET kind=?,until=?,label=? WHERE id=1""",(kind,retry,label))
+    c.commit()
+
+
 def sweep_tick(c,loader=None):
-    # Consume cached matches, day transitions and completed regions without delay.
-    # At most one network request per worker cycle, even when many items match.
+    # Consume cached matches without extra calls; at most one remote call per cycle.
+    sweep_schema(c)
+    stamp=now()
+    hold=c.execute('SELECT * FROM live_portal_hold WHERE id=1').fetchone()
+    if hold['kind'] and (not hold['until'] or hold['until']>stamp):return True
     load=loader or (lambda url:open_public(url,{'e-construction.gov.ua'}))
     did_fetch=False
     def fetch_once(url):
@@ -553,79 +665,245 @@ def sweep_tick(c,loader=None):
     for _ in range(32):
         progressed=_sweep_step(c,fetch_once)
         did_work=did_work or progressed
+        if progressed is None:return True       # Waiting, not an idle network slot.
         if not progressed or did_fetch:break
+    if not did_work:
+        return _manual_issue_tick(c,fetch_once)
     return did_work
 
+
 def _sweep_step(c,loader):
-    from core import ingest,digest
-    sweep_schema(c)
+    from core import digest
+    stamp=now()
     r=c.execute("""SELECT * FROM live_sweeps WHERE state IN ('queued','running')
-                  OR (state='paused' AND retry_after<=?) ORDER BY id LIMIT 1""",(now(),)).fetchone()
+                  OR (state='paused' AND retry_after<=?) ORDER BY id LIMIT 1""",(stamp,)).fetchone()
     if not r:return False
-    area=c.execute("""SELECT * FROM live_sweep_areas WHERE sweep=? AND state IN ('queued','running') ORDER BY seq LIMIT 1""",(r['id'],)).fetchone()
+    area=c.execute("""SELECT * FROM live_sweep_areas WHERE sweep=? AND state IN ('queued','running','tail') ORDER BY seq LIMIT 1""",(r['id'],)).fetchone()
     if not area:
-        c.execute("UPDATE live_sweeps SET state='report',stamped=?,error=NULL,retry_after=NULL WHERE id=?",(now(),r['id']));c.commit()
+        c.execute("UPDATE live_sweeps SET state='report',stamped=?,error=NULL,retry_after=NULL WHERE id=?",(stamp,r['id']));c.commit()
         return True
     def store(**fields):
         if fields:c.execute('UPDATE live_sweep_areas SET '+','.join(k+'=?' for k in fields)+' WHERE sweep=? AND region=?',
                             (*fields.values(),r['id'],area['region']))
-        c.execute("UPDATE live_sweeps SET state='running',stamped=?,error=NULL,retry_after=NULL WHERE id=?",(now(),r['id']))
+        c.execute("UPDATE live_sweeps SET state='running',stamped=?,error=NULL,retry_after=NULL,hold_kind=NULL WHERE id=?",(now(),r['id']))
         c.commit()
-    load=loader or (lambda url:open_public(url,{'e-construction.gov.ua'}))
+    def pause(label,hold_kind=None,retry=None):
+        c.execute("UPDATE live_sweeps SET state='paused',stamped=?,error=?,retry_after=?,hold_kind=? WHERE id=?",
+                  (now(),label,retry,hold_kind,r['id']))
+        if hold_kind:_portal_hold(c,hold_kind,retry,label)
+        else:c.commit()
+    def seen(number,result):
+        c.execute("""INSERT INTO live_sweep_seen VALUES(?,?,?,?)
+                     ON CONFLICT(sweep,region,number) DO UPDATE SET result=excluded.result""",
+                  (r['id'],area['region'],number,result))
+    def issue_state(issue,state,attempts,problem=None,row=None,due=None,object_id=None,retry_step=None):
+        values={'state':state,'attempts':attempts,'due':due,'stamped':now()}
+        if object_id is not None:values['object_id']=object_id
+        if retry_step is not None:values['retry_step']=retry_step
+        if row:values.update(title=row.get('title'),address=row.get('address'))
+        if problem:values.update(error_kind=problem[0],error=problem[1])
+        c.execute('UPDATE live_sweep_issues SET '+','.join(k+'=?' for k in values)+' WHERE id=?',(*values.values(),issue['id']))
+    def begin_tail(reason,**fields):store(state='tail',finish_state=reason,retry_due=None,**fields)
     def advance():
         if area['next_page']:
-            store(page=area['page']+1,listing=None,offset=0,next_page=0,state='running')
+            store(page=area['page']+1,listing=None,offset=0,next_page=0,state='running',list_attempts=0)
         else:
             previous=(dt.date.fromisoformat(area['day'])-dt.timedelta(days=1)).isoformat()
-            store(day=previous if previous>=r['first'] else area['day'],page=1,listing=None,fingerprint=None,
-                  offset=0,next_page=0,state='running' if previous>=r['first'] else 'exhausted')
-    try:
-        if area['listing'] is None:
-            page,nxt=parse_live_list(load(oblast_url(area['region'],area['day'],area['page'])))
+            if previous>=r['first']:
+                store(day=previous,page=1,listing=None,fingerprint=None,offset=0,next_page=0,state='running',list_attempts=0)
+            else:begin_tail('exhausted')
+    if area['retry_due'] and area['retry_due']>stamp:return None
+    if area['state']=='tail':
+        issue=c.execute("""SELECT * FROM live_sweep_issues WHERE sweep=? AND region=? AND state='deferred'
+                           ORDER BY id LIMIT 1""",(r['id'],area['region'])).fetchone()
+        if not issue:
+            store(state=area['finish_state'] or 'exhausted',retry_due=None)
+            return True
+        row,problem=_card_probe(loader,issue['number'],issue['url'],issue['day'],area['region'])
+        attempts=issue['attempts']+1
+        if problem and problem[3]:
+            # Respect the whole portal's restriction. This was still the final attempt for this card.
+            issue_state(issue,'manual',attempts,problem,row)
+            seen(issue['number'],'unresolved')
+            store(unresolved=area['unresolved']+1)
+            pause(problem[1],problem[3],problem[4])
+        elif problem:
+            issue_state(issue,'manual',attempts,problem,row)
+            seen(issue['number'],'unresolved')
+            store(unresolved=area['unresolved']+1)
+        else:
+            oid,new=_store_live_card(c,row)
+            issue_state(issue,'resolved',attempts,row=row,object_id=oid)
+            seen(issue['number'],'new' if new else 'other')
+            store(new=area['new']+int(new),other=area['other']+int(not new))
+        return True
+    if area['listing'] is None:
+        try:
+            page,nxt=parse_live_list(loader(oblast_url(area['region'],area['day'],area['page'])))
             fp=digest(page)
             if page and fp==area['fingerprint']:raise ValueError('Портал повторив сторінку; повноту не підтверджено')
-            store(listing=json.dumps(page),fingerprint=fp,next_page=int(nxt),offset=0,state='running')
+        except (OSError,ValueError) as error:
+            kind,label,retryable,hold,retry=sweep_failure(error,stamp)
+            if isinstance(error,ValueError):label=str(error)[:180]
+            attempts=area['list_attempts']+1
+            if hold:pause(label,hold,retry)
+            elif retryable and attempts<=len(SWEEP_RETRY_DELAYS):
+                due=_after(now(),SWEEP_RETRY_DELAYS[attempts-1])
+                store(list_attempts=attempts,retry_due=due)
+                c.execute('UPDATE live_sweeps SET error=? WHERE id=?',('Список області: '+label,r['id']));c.commit()
+            else:
+                # Never skip a failed page: there may be unknown cards on it.
+                pause('Список області: '+label,None,_after(now(),900) if retryable else None)
             return True
-        page=json.loads(area['listing'])
-        if area['offset']>=len(page):
-            advance();return True
-        number,url=page[area['offset']]
-        same=c.execute('SELECT 1 FROM live_sweep_seen WHERE sweep=? AND region=? AND number=?',(r['id'],area['region'],number)).fetchone()
-        if same:
-            # A listing pagination repeat is not a second known document.
-            store(offset=area['offset']+1);return True
-        local=c.execute("""SELECT o.region,d.issued,(SELECT min(received) FROM versions WHERE document_id=d.id) AS known_since FROM documents d JOIN objects o ON o.id=d.object_id
-                           WHERE d.source='edessb' AND d.official_id=?""",(number,)).fetchone()
-        added=0
-        if local:
-            # Only same-area, same-day records already present before this sweep count.
-            outcome=('known' if local['region']==area['region'] and local['issued']==area['day']
-                     and local['known_since'] and local['known_since']<r['requested'] else 'other')
-        else:
-            # A nonmatching or unparseable detail must break the streak.
-            markup=load(url)
-            try:row=parse_live_permit(number,url,markup,area['day'],area['day'])
-            except ValueError:row=None;outcome='unresolved'
-            else:outcome='other'
-            if row and not row['region']:outcome='unresolved'
-            elif row and row['region']==area['region']:
-                stats=ingest(c,'edessb',[row],period='Публічна картка · область')
-                if stats['objects'] or stats['versions']:
-                    added=1;outcome='new'
-                c.execute("INSERT OR IGNORE INTO fresh_documents VALUES('edessb',?,?)",(number,now()))
-        c.execute('INSERT INTO live_sweep_seen VALUES(?,?,?,?)',(r['id'],area['region'],number,outcome))
-        streak=area['repeats']+1 if outcome=='known' else 0
-        stop=(streak>=REGION_REPEAT_STOP and not r['exhaustive'])
-        store(offset=area['offset']+1,repeats=streak,new=area['new']+added,known=area['known']+int(outcome=='known'),
-              other=area['other']+int(outcome=='other'),unresolved=area['unresolved']+int(outcome=='unresolved'),
-              state='overlap' if stop else 'running')
-    except (OSError,ValueError) as e:
-        c.rollback()
-        stamp=now()
-        delay=3600 if isinstance(e,HTTPError) and e.code in (403,429,503) else 900
-        # A blocked/changed source is not evidence of coverage.
-        retry=_after(stamp,delay) if isinstance(e,OSError) else None
-        c.execute("UPDATE live_sweeps SET state='paused',stamped=?,error=?,retry_after=? WHERE id=?",
-          (stamp,f'ЄДЕССБ: HTTP {e.code}' if isinstance(e,HTTPError) else str(e)[:180],retry,r['id']))
-        c.commit()
+        store(listing=json.dumps(page),fingerprint=fp,next_page=int(nxt),offset=0,state='running',retry_due=None,list_attempts=0)
+        return True
+    page=json.loads(area['listing'])
+    if area['offset']>=len(page):
+        advance();return True
+    number,url=page[area['offset']]
+    same=c.execute('SELECT 1 FROM live_sweep_seen WHERE sweep=? AND region=? AND number=?',(r['id'],area['region'],number)).fetchone()
+    if same:
+        store(offset=area['offset']+1);return True
+    local=c.execute("""SELECT o.region,d.issued,(SELECT min(received) FROM versions WHERE document_id=d.id) AS known_since,d.object_id
+                       FROM documents d JOIN objects o ON o.id=d.object_id WHERE d.source='edessb' AND d.official_id=?""",(number,)).fetchone()
+    issue=c.execute("SELECT * FROM live_sweep_issues WHERE sweep=? AND region=? AND number=?",(r['id'],area['region'],number)).fetchone()
+    added=0
+    if local:
+        outcome=('known' if local['region']==area['region'] and local['issued']==area['day']
+                 and local['known_since'] and local['known_since']<r['requested'] else 'other')
+        if issue:issue_state(issue,'resolved',issue['attempts'],object_id=local['object_id'])
+    else:
+        row,problem=_card_probe(loader,number,url,area['day'],area['region'])
+        if problem:
+            attempts=(issue['attempts'] if issue else 0)+1
+            if not issue:
+                c.execute("""INSERT INTO live_sweep_issues(sweep,region,day,number,url,error_kind,error,state,stamped)
+                             VALUES(?,?,?,?,?,?,?,'retrying',?)""",
+                             (r['id'],area['region'],area['day'],number,url,problem[0],problem[1],now()))
+                issue=c.execute("SELECT * FROM live_sweep_issues WHERE sweep=? AND region=? AND number=?",(r['id'],area['region'],number)).fetchone()
+            if problem[3]:
+                issue_state(issue,'blocked',attempts,problem,row,problem[4])
+                store(repeats=0,retry_due=None)
+                pause(problem[1],problem[3],problem[4])
+            elif problem[2] and issue['retry_step']<len(SWEEP_RETRY_DELAYS):
+                due=_after(now(),SWEEP_RETRY_DELAYS[issue['retry_step']])
+                issue_state(issue,'retrying',attempts,problem,row,due,retry_step=issue['retry_step']+1)
+                store(repeats=0,retry_due=due)
+            else:
+                issue_state(issue,'deferred',attempts,problem,row)
+                seen(number,'deferred')
+                store(offset=area['offset']+1,repeats=0,retry_due=None)
+            return True
+        oid,new=_store_live_card(c,row)
+        added=int(new);outcome='new' if new else 'other'
+        if issue:issue_state(issue,'resolved',issue['attempts']+1,row=row,object_id=oid)
+    seen(number,outcome)
+    streak=area['repeats']+1 if outcome=='known' else 0
+    fields=dict(offset=area['offset']+1,repeats=streak,new=area['new']+added,known=area['known']+int(outcome=='known'),
+                other=area['other']+int(outcome=='other'))
+    if streak>=REGION_REPEAT_STOP and not r['exhaustive']:begin_tail('overlap',**fields)
+    else:store(state='running',retry_due=None,**fields)
     return True
+
+
+def _manual_issue_tick(c,loader):
+    issue=c.execute("SELECT * FROM live_sweep_issues WHERE state='manual_queued' ORDER BY id LIMIT 1").fetchone()
+    if not issue:return False
+    existing=c.execute("SELECT object_id FROM documents WHERE source='edessb' AND official_id=?",(issue['number'],)).fetchone()
+    if existing:
+        c.execute("UPDATE live_sweep_issues SET state='resolved',object_id=?,stamped=? WHERE id=?",(existing[0],now(),issue['id']))
+        c.commit()
+        return True
+    row,problem=_card_probe(loader,issue['number'],issue['url'],issue['day'],issue['region'])
+    if problem:
+        kind,label,_,hold,retry=problem
+        c.execute("""UPDATE live_sweep_issues SET state='manual',error_kind=?,error=?,attempts=attempts+1,
+                     due=NULL,stamped=?,title=coalesce(?,title),address=coalesce(?,address) WHERE id=?""",
+                  (kind,label,now(),(row or {}).get('title'),(row or {}).get('address'),issue['id']))
+        if hold=='rate_limit':_portal_hold(c,hold,retry,label)
+    else:
+        oid,_new=_store_live_card(c,row)
+        if oid:
+            c.execute("UPDATE live_sweep_issues SET state='resolved',object_id=?,attempts=attempts+1,due=NULL,stamped=? WHERE id=?",(oid,now(),issue['id']))
+        else:
+            c.execute("UPDATE live_sweep_issues SET state='resolved',error_kind='not_applicable',error='Картка не належить до цього оновлення',attempts=attempts+1,due=NULL,stamped=? WHERE id=?",(now(),issue['id']))
+    c.commit()
+    return True
+
+
+def _issue_payload(row):
+    out=dict(row)
+    out['can_retry']=out['state']=='manual' and out['error_kind']!='access_denied'
+    out['can_assign']=out['state']=='manual'
+    return out
+
+
+def sweep_issue_list(c,after=0):
+    rows=c.execute("""SELECT i.* FROM live_sweep_issues i WHERE i.state!='resolved' AND i.id>?
+                      AND NOT EXISTS(SELECT 1 FROM live_sweep_issues later WHERE later.region=i.region AND later.number=i.number AND later.id>i.id)
+                      ORDER BY i.id LIMIT 101""",(after,)).fetchall()
+    return {'items':[_issue_payload(r) for r in rows[:100]],'next':rows[99]['id'] if len(rows)>100 else None}
+
+
+def sweep_issue_action(c,user,body):
+    from core import audit,digest,validate
+    c.execute('BEGIN IMMEDIATE')
+    ident=body.get('id')
+    if type(ident) is not int or ident<1:raise ValueError('Виберіть запис')
+    row=c.execute("SELECT * FROM live_sweep_issues WHERE id=?",(ident,)).fetchone()
+    if not row:raise LookupError('Запис не знайдено')
+    if row['state']!='manual':raise ValueError('Поточний стан не дозволяє ручну дію')
+    n=row['number']
+    action=body.get('action')
+    if action=='retry':
+        if row['error_kind']=='access_denied':raise PermissionError('Джерело відхилило доступ; автоматичний повтор вимкнено')
+        c.execute("UPDATE live_sweep_issues SET state='manual_queued',stamped=? WHERE id=?",(now(),ident))
+    elif action=='assign':
+        region=body.get('region')
+        if region not in REGIONS:raise ValueError('Виберіть підтверджену область')
+        oid=body.get('object_id')
+        exists=c.execute("""SELECT d.object_id,o.region,o.owner,o.merged_into FROM documents d JOIN objects o ON o.id=d.object_id
+                           WHERE d.source='edessb' AND d.official_id=?""",(n,)).fetchone()
+        if exists and oid!=exists['object_id']:
+            raise ValueError('Номер вже прив’язаний до картки №'+str(exists['object_id']))
+        if oid is not None:
+            if type(oid) is not int or oid<1:raise ValueError('Некоректний номер картки')
+            target=c.execute('SELECT * FROM objects WHERE id=? AND merged_into IS NULL',(oid,)).fetchone()
+            if not target:raise LookupError('Картку не знайдено')
+            if user['role']=='manager' and target['owner'] not in (None,user['id']):
+                raise PermissionError('Картка іншого менеджера')
+            if target['region'] and target['region']!=region:raise ValueError('Область не відповідає картці')
+            title=target['title'] or row['title']
+            address=target['address'] or row['address']
+        else:
+            title=str(body.get('title') or '').strip()
+            address=str(body.get('address') or '').strip()
+            if not title or not address:raise ValueError('Вкажіть звірені назву й адресу об’єкта')
+        if not _official_detail_url(row['url']):raise ValueError('Не підтверджено джерело')
+        key='permit:'+n
+        if not exists:
+            alias=c.execute("SELECT object_id FROM object_aliases WHERE source='edessb' AND official_id=?",(key,)).fetchone()
+            same=c.execute("SELECT id FROM objects WHERE source='edessb' AND official_id=?",(key,)).fetchone()
+            if (alias and alias[0]!=oid) or (same and same[0]!=oid):raise ValueError('Цей номер вже належить іншому об’єкту')
+            payload=validate({'object_id':key,'document_id':n,'number':n,'title':title,'address':address,
+                      'region':region,'url':row['url'],'type':'Ручна звірка ЄДЕССБ','participants':[]})
+            stamp=now()
+            if oid is None:
+                oid=c.execute("""INSERT INTO objects(source,official_id,title,address,region,created,checked,changed,added_month)
+                                 VALUES('edessb',?,?,?,?,?,?,?,?)""",
+                              (key,title,address,region,stamp,stamp,stamp,today()[:7])).lastrowid
+            else:
+                c.execute("INSERT OR IGNORE INTO object_aliases VALUES('edessb',?,?)",(key,oid))
+            h=digest(payload)
+            doc=c.execute("""INSERT INTO documents(source,official_id,object_id,number,type,url,current_hash)
+                            VALUES('edessb',?,?,?,?,?,?)""",(n,oid,n,payload['type'],row['url'],h)).lastrowid
+            c.execute("INSERT INTO versions(document_id,hash,payload,received) VALUES(?,?,?,?)",
+                      (doc,h,json.dumps(payload,ensure_ascii=False),stamp))
+        if oid is not None:
+            c.execute('UPDATE objects SET region=?,revision=revision+1 WHERE id=? AND (region IS NULL OR region=\'\')',(region,oid))
+            audit(c,oid,user['id'],'manual-live-assignment',{}, {'number':n,'region':region})
+            c.execute("INSERT OR IGNORE INTO fresh_documents VALUES('edessb',?,?)",(n,now()))
+        c.execute("UPDATE live_sweep_issues SET state='resolved',object_id=?,stamped=? WHERE id=?",(oid,now(),ident))
+    else:raise ValueError('Невідома дія')
+    c.commit()
+    return {'item':_issue_payload(c.execute('SELECT * FROM live_sweep_issues WHERE id=?',(ident,)).fetchone())}

@@ -248,6 +248,10 @@ def main():
    for f in Path(a.backup_dir).glob(DB.stem+'-*.sqlite3'):
     if time.time()-f.stat().st_mtime>max(1,a.retention)*86400:f.unlink()
   if a.once:break
-  time.sleep(3)
+  # Wake near a scheduled card/page retry rather than waiting another polling cycle.
+  due=c.execute("""SELECT min(a.retry_due) FROM live_sweep_areas a JOIN live_sweeps s ON s.id=a.sweep
+                   WHERE s.state='running' AND a.state IN ('running','queued') AND a.retry_due IS NOT NULL""").fetchone()[0]
+  seconds=(dt.datetime.fromisoformat(due)-dt.datetime.now(dt.timezone.utc)).total_seconds() if due else 3
+  time.sleep(max(.1,min(3,seconds)))
  c.close()
 if __name__=='__main__':main()

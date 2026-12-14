@@ -79,11 +79,11 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(req,[oblast_url(LV,DAY),detail_url(90),oblast_url(LV,first)])
     def test_remote_denial_keeps_cursor_and_is_not_success(self):
         sweep_request(self.c,[VO],DAY,DAY)
-        def unavailable(url):raise HTTPError(url,503,'Unavailable',{},None)
+        def unavailable(url):raise HTTPError(url,403,'Forbidden',{},None)
         sweep_tick(self.c,unavailable)
         p=sweep_status(self.c)
         self.assertEqual((p['job']['state'],p['job']['areas'][0]['page'],p['last_full']),('paused',1,None))
-        self.assertIn('503',p['job']['error'])
+        self.assertIn('403',p['job']['error'])
         sweep_request(self.c,resume=True)
         self.assertEqual(sweep_status(self.c)['job']['state'],'queued')
     def test_schedule_anchor_keeps_monthly_check_on_live_source(self):

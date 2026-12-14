@@ -197,6 +197,24 @@ class Handler(BaseHTTPRequestHandler):
    if path=='/api/logout' and post:
     token=SimpleCookie(self.headers.get('Cookie',''))['sid'].value;c.execute('DELETE FROM sessions WHERE token=?',(token,));c.commit();return self.send(200,{'ok':True},headers={'Set-Cookie':'sid=; Max-Age=0; Path=/'})
    if path=='/api/me':return self.send(200,dict(u)|{'demo':os.environ.get('STRIDER_DEMO')=='1','today':today()})
+   if path in ('/api/sweep-issues','/api/sweep-issues.csv'):
+    from edessb_details import sweep_issue_list,sweep_issue_action
+    if os.environ.get('STRIDER_DEMO')=='1':
+     if post:raise PermissionError('Ручна звірка недоступна в деморежимі')
+     return self.send(200,{'items':[],'next':None})
+    if path.endswith('.csv') and not post:
+     buf=io.StringIO();csvout=csv.writer(buf)
+     csvout.writerow(['Номер документа','Область перевірки','Дата пошуку','Тип проблеми','Проблема','Стан','Спроб','Назва','Адреса','Посилання'])
+     for row in c.execute("""SELECT number,region,day,error_kind,error,state,attempts,title,address,url
+                             FROM live_sweep_issues i WHERE state!='resolved'
+                             AND NOT EXISTS(SELECT 1 FROM live_sweep_issues later WHERE later.region=i.region AND later.number=i.number AND later.id>i.id) ORDER BY id"""):
+      csvout.writerow([("'"+v if isinstance(v,str) and v.lstrip().startswith(('=','+','-','@')) else v) for v in row])
+     return self.send(200,'\ufeff'+buf.getvalue(),'text/csv; charset=utf-8',{'Content-Disposition':'attachment; filename=strider-sweep-issues.csv'})
+    if path=='/api/sweep-issues' and post:return self.send(200,sweep_issue_action(c,u,self.body()))
+    if path=='/api/sweep-issues':
+     cursor=int(qs.get('after',['0'])[0])
+     if not 0<=cursor<=2**63-1:raise ValueError('Некоректна сторінка')
+     return self.send(200,sweep_issue_list(c,cursor))
    if path=='/api/live-sweep':
     from edessb_details import sweep_request,sweep_status
     if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})

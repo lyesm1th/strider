@@ -60,6 +60,10 @@ async function registryScreen(){
  <button type="button" id="sweepresume" hidden>Продовжити з місця зупинки</button>
  <button type="button" id="freshobjects">Відкрити знайдені об’єкти</button></div></form>
  <p id="sweepstatus" role="status">Перевіряю стан…</p><div id="sweepareas"></div></section>
+ <details class="panel section" id="sweepissues"><summary>Помилки та ручна звірка</summary>
+ <p>Після тимчасової помилки повторюємо через 5, 10 і 15 секунд. Якщо картка не відкрилась, повертаємося до неї після восьми відомих записів поспіль або наприкінці області. Якщо й тоді не вдасться, звірте документ вручну.</p>
+ <div class="toolbar"><button type="button" id="issueRefresh">Оновити список</button> <a href="/api/sweep-issues.csv" download>Завантажити CSV</a></div>
+ <p id="issueStatus" role="status"></p><div id="issueList"></div></details>
  <section class="panel section"><h2>Звіти</h2><label>Місяць звіту<select id="nationalmonth"><option value="">Усі місяці</option></select></label><div id="nationalreports"></div></section>
  <details class="panel section"><summary>Історичний архів та додаткові об’єкти</summary>
  <p>Архів доповнює старі періоди, але не замінює оновлення живого реєстру.</p>
@@ -73,6 +77,7 @@ async function registryScreen(){
   return refresh();
  }
  bind('registryback',()=>leave());
+ bindSweepIssues();
  bind('freshobjects',()=>{const q=new URLSearchParams('feed=portal&sort=added');for(const r of active?.regions||[])if(active.regions.length<opts.registryRegions.length)q.append('region',r);return leave(q)});
  function renderReports(){
   const previous=month.value;
@@ -91,17 +96,18 @@ async function registryScreen(){
    if(!f.isConnected||epoch!==pollGeneration)return;
    active=live.job;
    const states={queued:'у черзі',running:'перевіряється',report:'зберігається звіт',paused:'призупинено',done:'завершено'};
-   const labels={queued:'очікує',running:'відкрита сторінка',overlap:'8 відомих поспіль',exhausted:'сторінки закінчилися'};
-   const current=active?.areas.find(a=>a.state==='running')||active?.areas.find(a=>a.state==='queued');
+   const labels={queued:'очікує',running:'відкрита сторінка',tail:'повторна звірка відкладених',overlap:'8 відомих поспіль',exhausted:'сторінки закінчилися'};
+   const current=active?.areas.find(a=>['running','tail'].includes(a.state))||active?.areas.find(a=>a.state==='queued');
    const complete=active?.areas.filter(a=>['overlap','exhausted'].includes(a.state)).length||0;
    const added=active?.areas.reduce((n,a)=>n+a.new,0)||0;
    const remain=live.due?Math.max(0,Math.ceil((Date.parse(live.due)-Date.now())/86400000)):null;
    statusBox.textContent=(localError?localError+' · ':'')+(active?`Живий реєстр: ${states[active.state]||active.state} · ${complete}/${active.areas.length} областей · ${added} нових`:'Живого оновлення ще немає.')+
     (current?` · ${current.region} · ${current.day} · стор. ${current.page}`:'')+
-    (active?.error?' · '+active.error:'')+(remain===null?'':` · до планового запуску ${remain} дн.`);
+    (active?.error?' · '+active.error:live.portal_hold?.label?' · '+live.portal_hold.label:'')+(remain===null?'':` · до планового запуску ${remain} дн.`);
    el('sweepareas').innerHTML=active&&active.areas.length?`<details><summary>Результати по областях</summary>${active.areas.map(a=>`<p>${E(a.region)} · ${E(labels[a.state]||a.state)} · ${a.new} нових · ${a.known} відомих${a.unresolved?' · '+a.unresolved+' не звірено':''}</p>`).join('')}</details>`:'';
    el('sweeprun').disabled=!!active&&['queued','running','report','paused'].includes(active.state);
    el('sweepresume').hidden=active?.state!=='paused';
+   el('sweepresume').disabled=live.portal_hold?.kind==='rate_limit';
    reports=archive.reports||[];
    renderReports();
    el('nationalrun').disabled=!!archive.job&&['queued','running'].includes(archive.job.state);
@@ -116,6 +122,78 @@ async function registryScreen(){
  bind('nationalrun',()=>update('national',{}));
  bind('freshchernihiv',()=>update('fresh',{provider:'chernihiv'}));
  update();
+}
+function bindSweepIssues(){
+ const panel=el('sweepissues'), box=el('issueList'), status=el('issueStatus'), refreshBtn=el('issueRefresh');
+ let busy=false, cursor=null, loaded=false;
+ const states={queued:'У черзі',running:'Перевіряється',retrying:'Очікує автоматичного повтору',manual_queued:'Ручний повтор у черзі',blocked:'Зупинено джерелом',retry:'Очікує повтору',retry_wait:'Очікує повтору',
+  deferred:'Відкладено до завершальної перевірки',unresolved:'Потребує ручної звірки',manual:'Потребує ручної звірки',
+  exhausted:'Потребує ручної звірки',resolved:'Звірено',assigned:'Прив’язано',done:'Звірено',failed:'Потребує ручної звірки'};
+ const kinds={timeout:'Тайм-аут',connection:'З’єднання',server:'Тимчасова помилка реєстру',access_denied:'Доступ обмежено',format:'Формат картки',missing_region:'Не визначено область',region_mismatch:'Область не збігається',not_applicable:'Поза межами оновлення',network:'Помилка мережі',http:'Помилка реєстру',http_error:'Помилка реєстру',
+  rate_limit:'Реєстр обмежив запити',not_found:'Картку не знайдено',parse:'Не вдалося прочитати картку',
+  mismatch:'Дані картки не збігаються',identity:'Не підтверджено об’єкт',temporary:'Тимчасова помилка',unknown:'Інша помилка'};
+ function original(raw){
+  try{const u=new URL(raw);return u.protocol==='https:'&&u.host==='e-construction.gov.ua'&&!u.username&&!u.password?u.href:null}catch{return null}
+ }
+ function row(issue){
+  const actionable=['unresolved','manual','exhausted','failed'].includes(issue.state);
+  const retry=issue.can_retry??actionable, assign=issue.can_assign??actionable;
+  const source=original(issue.url);
+  const regionOpts=opts.registryRegions.map(r=>`<option value="${E(r)}" ${r===issue.region?'selected':''}>${E(r)}</option>`).join('');
+  const retryAt=Date.parse(issue.due);
+  const due=Number.isFinite(retryAt)&&['queued','retrying','manual_queued'].includes(issue.state)
+   ?' · Орієнтовно: '+new Date(retryAt).toLocaleString('uk-UA'):'';
+  const errors=[kinds[issue.error_kind]||'Помилка перевірки',issue.error].filter((v,i,a)=>v&&a.indexOf(v)===i).join(' · ');
+  return `<article class="note"><strong>${E(issue.number||'Без номера документа')}</strong>
+   <div>${E(issue.region||'Область не підтверджено')} · ${E(issue.day||'Без дати')}</div>
+   <div>${E(states[issue.state]||'Потребує уточнення')} · Спроб: ${E(issue.attempts??0)}${E(due)}</div>
+   <div>${E(errors)}</div>
+   <div class="toolbar">${source?`<a href="${E(source)}" target="_blank" rel="noopener noreferrer">Відкрити картку ЄДЕССБ</a>`:''}
+   ${issue.object_id?`<button type="button" data-issue-open="${E(issue.object_id)}">Відкрити об’єкт</button>`:''}
+   ${retry?`<button type="button" data-issue-retry="${E(issue.id)}">Повторити один раз</button>`:''}</div>
+   ${assign?`<details><summary>Звірити і прив’язати вручну</summary>
+   <p>Вкажіть ID наявного об’єкта або підтверджені назву й адресу з документа. Новий об’єкт збереже ці дані без вигаданої точки на карті.</p>
+   <form data-issue-assign="${E(issue.id)}"><div class="grid">
+   <label>Область<select name="region" required><option value="">Виберіть область</option>${regionOpts}</select></label>
+   <label>ID наявного об’єкта<input name="object_id" type="number" min="1" step="1"></label>
+   <label>Назва нового об’єкта<input name="title" maxlength="400" value="${E(issue.title||'')}"></label>
+   <label>Підтверджена адреса<input name="address" maxlength="500" value="${E(issue.address||'')}"></label></div>
+   <label><input type="checkbox" required>Підтверджую, що перевірив документ і зіставив об’єкт</label>
+   <button type="submit">Підтвердити прив’язку</button></form></details>`:''}</article>`;
+ }
+ async function load(after=null,body=null){
+  if(busy||!panel.isConnected)return;
+  busy=true;refreshBtn.disabled=true;
+  status.textContent=body?'Зберігаю рішення…':'Завантажую список…';
+  try{
+   if(body)await api('sweep-issues',body);
+   const data=await api('sweep-issues'+(after==null?'':'?after='+encodeURIComponent(after)));
+   if(!panel.isConnected)return;
+   const rows=data.items||[];
+   cursor=data.next??null;loaded=true;
+   const markup=rows.length?rows.map(row).join(''):'<p class="muted">У цій черзі немає записів.</p>';
+   box.querySelector('#issueMore')?.remove();
+   if(after==null)box.innerHTML=markup;else box.insertAdjacentHTML('beforeend',markup);
+   if(cursor!==null)box.insertAdjacentHTML('beforeend','<button type="button" id="issueMore">Показати ще</button>');
+   status.textContent=body?(body.action==='retry'?'Одну повторну спробу поставлено у чергу.':'Прив’язку збережено.'):'';
+  }catch(e){if(panel.isConnected)status.textContent=e.message}
+  finally{busy=false;refreshBtn.disabled=false}
+ }
+ panel.addEventListener('toggle',()=>{if(panel.open&&!loaded)load()});
+ refreshBtn.onclick=()=>load();
+ box.addEventListener('click',e=>{
+  const b=e.target.closest('button');if(!b)return;
+  if(b.id==='issueMore')return load(cursor);
+  if(b.dataset.issueOpen)return openObject(b.dataset.issueOpen).catch(showError);
+  if(b.dataset.issueRetry)return load(null,{id:Number(b.dataset.issueRetry),action:'retry'});
+ });
+ box.addEventListener('submit',e=>{
+  const form=e.target;if(!form.matches('[data-issue-assign]'))return;e.preventDefault();
+  const f=new FormData(form),id=Number(form.dataset.issueAssign),region=f.get('region');
+  const object_id=Number(f.get('object_id')),title=f.get('title').trim(),address=f.get('address').trim();
+  if(!region||(!object_id&&(!title||!address))){status.textContent='Виберіть область і вкажіть ID наявного об’єкта або назву та підтверджену адресу.';return}
+  load(null,{id,action:'assign',region,...(object_id?{object_id}:{title,address})});
+ });
 }
 function readMapBounds(raw){
  const b=Array.isArray(raw)?raw:(typeof raw==='string'?raw.split(',').map(Number):[]);

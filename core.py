@@ -65,7 +65,7 @@ def init(c):
   c.execute("ALTER TABLE registry_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'archive'")
  from edessb_details import fresh_schema,sweep_schema
  fresh_schema(c);sweep_schema(c)
- c.execute('PRAGMA user_version=5');c.commit()
+ c.execute('PRAGMA user_version=6');c.commit()
 def password(p,salt=None):
  salt=salt or secrets.token_hex(16);return salt+'$'+hashlib.pbkdf2_hmac('sha256',p.encode(),salt.encode(),250000).hex()
 def check_password(p,stored):return hmac.compare_digest(password(p,stored.split('$')[0]),stored)
