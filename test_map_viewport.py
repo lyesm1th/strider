@@ -52,6 +52,21 @@ class ViewportTest(unittest.TestCase):
         self.assertEqual(self.c.execute('SELECT count(*)'+base,a).fetchone()[0],3)
         self.assertEqual(map_results(self.c,f|{'viewport':['44,22,53,41']},self.user)['mapped'],3)
         self.assertEqual(self.ask('51.49,25.49,51.6,25.6',no_coords=1)['mapped'],0)
+    def test_secondary_records_use_ordinary_pins_only_with_coordinates(self):
+        self.c.executemany("INSERT INTO objects(source,official_id,title,region,lat,lon) VALUES(?,?,?,?,?,?)",[
+            ('municipal','mun1','Школа', 'Волинська',51.45,25.45),
+            ('municipal','mun2','Склад без точки', 'Волинська',None,None),
+        ])
+        data=self.ask('51.44,25.44,51.46,25.46',region='Волинська')
+        self.assertEqual(data['mapped'],1)
+        point=data['groups'][0]
+        self.assertEqual((point['title'],point['lat'],point['lon']),('Школа',51.45,25.45))
+        self.assertNotIn('source',point)
+        page=self.ask('51.44,25.44,51.46,25.46',region='Волинська',cell=f"{point['gx']},{point['gy']}")
+        self.assertEqual([o['title'] for o in page['items']],['Школа'])
+        self.assertNotIn('source',page['items'][0])
+        base,args,_,_=query(self.c,{'no_coords':['1']},self.user)
+        self.assertIn(('Склад без точки','municipal'),[tuple(r) for r in self.c.execute('SELECT o.title,o.source '+base,args)])
     def test_reject_invalid_extents_and_cells(self):
         for x in ('nan,22,53,41','44,22,44,41','44,22,53,999','44,22,53','44,41,53,22'):
             with self.subTest(x=x),self.assertRaises(ValueError):self.ask(x)

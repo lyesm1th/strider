@@ -10,7 +10,7 @@ function badgeStatus(s){return `<span class="pill status-${statuses.indexOf(s)}"
 document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){const field=document.querySelector('#search input');if(field){e.preventDefault();field.focus()}}});
 async function boot(){try{me=await api('me');opts=await api('options');try{const outline=await fetch('/land.json').then(r=>r.ok?r.json():[]);land=Array.isArray(outline)?outline:[]}catch{};userbox.innerHTML=`<span class="muted">${E(me.name)} · ${E(roleNames[me.role]||me.role)}</span> <button id="logout">Вийти</button>`;bind('logout',async()=>{await api('logout',{});location.reload()});await refresh()}catch(e){form('login',async b=>{await api('login',b);location.reload()})}}
 function navigateList(){detail=null;refresh().then(()=>window.scrollTo(0,scroll))}
-async function refresh(){detail=null;history.replaceState(null,'','#'+params.toString());let d=await api('objects?'+params),saved=await api('filters');root.innerHTML=`<div class="workspace"><aside class="sidebar glass"><span class="eyebrow">НАВІГАЦІЯ</span><div class="queues">${queueItems.map(([k,t,i])=>`<button data-queue="${k}" class="${(params.get('queue')||'')===k?'active':''}" aria-pressed="${(params.get('queue')||'')===k}">${icon(i)}<span>${t}</span></button>`).join('')}</div><div class="sidebar-bottom"><span class="eyebrow">ПОТОЧНА ВИБІРКА</span><div>${icon('building')}<span>Об’єкти</span><b>${d.total}</b></div><div>${icon('pin')}<span>Без координат</span><b>${d.missing}</b></div></div></aside><div class="workspace-main"><div class="toolbar topbar"><div style="flex:1"><h1>Об’єкти</h1>${!me.demo?'<button id="registry" class="primary">Пошук у ЄДЕССБ</button>':''}<p class="muted">Історична база будівництва та робочі перевірки</p></div>${me.role==='admin'?'<button id="admin">Адміністрування</button>':''}<a id="export" href="/api/export?${E(params.toString())}">Експорт CSV</a></div>${me.demo?'<div class="notice">ДЕМОРЕЖИМ · усі об’єкти та адреси умовні</div>':''}<form id="search" class="toolbar searchbar"><div class="searchfield">${icon('search')}<input name="q" aria-label="Пошук об’єктів" placeholder="Назва, адреса, документ, компанія, ЄДРПОУ" value="${E(params.get('q')||'')}"><kbd>Ctrl K</kbd></div><button class="primary">Знайти</button><button type="button" id="more">${filtersOpen?'Менше фільтрів':'Усі фільтри'}</button><button type="button" id="reset">Скинути</button></form><div class="filters">${sel('region','Регіон',opts.region)}${sel('category','Тип об’єкта',opts.category)}${sel('status','Опрацювання',statuses)}${sel('stage','Стадія',stages)}${sel('added_month','Місяць додавання',d.months||[])}<label>Сортування<select data-filter="sort"><option value="issued">Дата дозволу</option><option value="added">Нові за датою додавання</option><option value="priority">Пріоритетні першими</option><option value="changed">Остання зміна</option><option value="next">Наступна дія</option><option value="name">Назва</option></select></label></div>${filtersOpen?`<div class="panel section"><div class="grid">${sel('locality','Населений пункт',opts.locality,true)}${sel('work_type','Вид робіт',opts.work_type,true)}${sel('consequence','Клас наслідків',[...opts.consequence,'Невідомо'],true)}${sel('source','Джерело',opts.source,true)}${sel('type','Тип документа',opts.type,true)}${sel('state','Стан документа',opts.state,true)}${sel('region','Регіони',opts.region,true)}${sel('category','Типи',opts.category,true)}${sel('exclude_category','Виключити типи',opts.category,true)}${sel('status','Стани опрацювання',statuses,true)}${['issued','start_date','changed','next_action'].map((k,i)=>`<div><small>${['Дозвіл','Фактичний старт','Зміна','Наступна дія'][i]}</small><label>Від<input type="date" data-filter="${k}_from" value="${E(params.get(k+'_from')||'')}"></label><label>До<input type="date" data-filter="${k}_to" value="${E(params.get(k+'_to')||'')}"></label></div>`).join('')}<label><span>Без координат</span><input type="checkbox" data-filter="no_coords" ${params.has('no_coords')?'checked':''}></label><label><span>Без контакту</span><input type="checkbox" data-filter="no_contact" ${params.has('no_contact')?'checked':''}></label><label><span>Невідома дата дозволу</span><input type="checkbox" data-filter="unknown_date" ${params.has('unknown_date')?'checked':''}></label><label><span>Включити архів</span><input type="checkbox" data-filter="archived" ${params.has('archived')?'checked':''}></label></div></div>`:''}<div class="toolbar"><button id="pilot">Пілот · склади та промисловість</button><button id="savefilter">Зберегти фільтр</button><select id="saved"><option value="">Збережені набори</option>${saved.map(s=>`<option value="${E(s.query)}">${E(s.name)}</option>`).join('')}</select></div><p id="regionalstatus" class="notice" role="status" hidden></p><div class="meta">${[...params].filter(([k])=>!['page','map_view'].includes(k)).map(([k,v])=>`<span class="pill">${E(filterNames[k]||k)}${['no_coords','no_contact','unknown_date','archived'].includes(k)?'':': '+E(v)}</span>`).join('')}<strong>${d.total} об’єктів</strong> · ${d.missing} без координат</div><div class="mobile-toggle"><button id="listview" aria-pressed="${view==='list'}">${icon('list')} Список</button><button id="mapview" aria-pressed="${view==='map'}">${icon('map')} Карта</button></div><p id="error" role="alert"></p><div class="split" data-view="${view}"><section class="panel list"><div class="listhead"><h2>Реєстр</h2><span class="pill">${d.total}</span></div>${d.items.length?d.items.map(o=>`<button class="item" data-id="${o.id}"><span class="object-icon">${icon((o.manual_category||o.category)==='Промисловість'?'factory':'building')}</span><div class="item-body"><div class="meta">${badgeStatus(o.status)} ${E(o.manual_category||o.category||'Невідомий тип')}${o.source==='chernihiv-muo'?' <span class="pill">МУО · не дозвіл</span>':''}</div><strong>${o.priority?'★ ':''}${E(o.title||'Без назви')}</strong><span class="muted">${E(o.address||'Адреса невідома')}</span><div class="meta"><span>Дозвіл: ${E(o.issued||'невідомо')}</span><span>Стадія: ${E(o.stage)}</span>${o.next_action?`<span>Дія: ${E(o.next_action)}</span>`:''}</div></div><span class="chevron" aria-hidden="true">›</span></button>`).join(''):'<div class="empty">Немає об’єктів за вибраними фільтрами. Скиньте частину фільтрів або імпортуйте дані.</div>'}<div class="pager"><button id="prev" ${d.page<=1?'disabled':''}>Назад</button><small>Сторінка ${d.page}</small><button id="next" ${d.page*30>=d.total?'disabled':''}>Далі</button></div></section><section class="panel map"><div class="maphead"><strong>Карта об’єктів</strong><div class="muted">Оглядова офлайн-карта · без дорожньої деталізації</div></div><div id="mapcanvas"></div><div class="section"><div class="meta">${statuses.map((s,i)=>`<span style="color:${colors[i]}">● ${s}</span>`).join('')}</div><small>У всій вибірці без координат: ${d.missing}</small></div></section></div></div></div>`;
+async function refresh(){detail=null;history.replaceState(null,'','#'+params.toString());let d=await api('objects?'+params),saved=await api('filters');root.innerHTML=`<div class="workspace"><aside class="sidebar glass"><span class="eyebrow">НАВІГАЦІЯ</span><div class="queues">${queueItems.map(([k,t,i])=>`<button data-queue="${k}" class="${(params.get('queue')||'')===k?'active':''}" aria-pressed="${(params.get('queue')||'')===k}">${icon(i)}<span>${t}</span></button>`).join('')}</div><div class="sidebar-bottom"><span class="eyebrow">ПОТОЧНА ВИБІРКА</span><div>${icon('building')}<span>Об’єкти</span><b>${d.total}</b></div><div>${icon('pin')}<span>Без координат</span><b>${d.missing}</b></div></div></aside><div class="workspace-main"><div class="toolbar topbar"><div style="flex:1"><h1>Об’єкти</h1>${!me.demo?'<button id="registry" class="primary">Пошук у ЄДЕССБ</button>':''}<p class="muted">Історична база будівництва та робочі перевірки</p></div>${me.role==='admin'?'<button id="admin">Адміністрування</button>':''}<a id="export" href="/api/export?${E(params.toString())}">Експорт CSV</a></div>${me.demo?'<div class="notice">ДЕМОРЕЖИМ · усі об’єкти та адреси умовні</div>':''}<form id="search" class="toolbar searchbar"><div class="searchfield">${icon('search')}<input name="q" aria-label="Пошук об’єктів" placeholder="Назва, адреса, документ, компанія, ЄДРПОУ" value="${E(params.get('q')||'')}"><kbd>Ctrl K</kbd></div><button class="primary">Знайти</button><button type="button" id="more">${filtersOpen?'Менше фільтрів':'Усі фільтри'}</button><button type="button" id="reset">Скинути</button></form><div class="filters">${sel('region','Регіон',opts.region)}${sel('category','Тип об’єкта',opts.category)}${sel('status','Опрацювання',statuses)}${sel('stage','Стадія',stages)}${sel('added_month','Місяць додавання',d.months||[])}<label>Сортування<select data-filter="sort"><option value="issued">Дата дозволу</option><option value="added">Нові за датою додавання</option><option value="priority">Пріоритетні першими</option><option value="changed">Остання зміна</option><option value="next">Наступна дія</option><option value="name">Назва</option></select></label></div>${filtersOpen?`<div class="panel section"><div class="grid">${sel('locality','Населений пункт',opts.locality,true)}${sel('work_type','Вид робіт',opts.work_type,true)}${sel('consequence','Клас наслідків',[...opts.consequence,'Невідомо'],true)}${sel('source','Джерело',opts.source,true)}${sel('type','Тип документа',opts.type,true)}${sel('state','Стан документа',opts.state,true)}${sel('region','Регіони',opts.region,true)}${sel('category','Типи',opts.category,true)}${sel('exclude_category','Виключити типи',opts.category,true)}${sel('status','Стани опрацювання',statuses,true)}${['issued','start_date','changed','next_action'].map((k,i)=>`<div><small>${['Дозвіл','Фактичний старт','Зміна','Наступна дія'][i]}</small><label>Від<input type="date" data-filter="${k}_from" value="${E(params.get(k+'_from')||'')}"></label><label>До<input type="date" data-filter="${k}_to" value="${E(params.get(k+'_to')||'')}"></label></div>`).join('')}<label><span>Без координат</span><input type="checkbox" data-filter="no_coords" ${params.has('no_coords')?'checked':''}></label><label><span>Без контакту</span><input type="checkbox" data-filter="no_contact" ${params.has('no_contact')?'checked':''}></label><label><span>Невідома дата дозволу</span><input type="checkbox" data-filter="unknown_date" ${params.has('unknown_date')?'checked':''}></label><label><span>Включити архів</span><input type="checkbox" data-filter="archived" ${params.has('archived')?'checked':''}></label></div></div>`:''}<div class="toolbar"><button id="pilot">Пілот · склади та промисловість</button><button id="savefilter">Зберегти фільтр</button><select id="saved"><option value="">Збережені набори</option>${saved.map(s=>`<option value="${E(s.query)}">${E(s.name)}</option>`).join('')}</select></div><p id="regionalstatus" class="notice" role="status" hidden></p><div class="meta">${[...params].filter(([k])=>!['page','map_view'].includes(k)).map(([k,v])=>`<span class="pill">${E(filterNames[k]||k)}${['no_coords','no_contact','unknown_date','archived'].includes(k)?'':': '+E(v)}</span>`).join('')}<strong>${d.total} об’єктів</strong> · ${d.missing} без координат</div><div class="mobile-toggle"><button id="listview" aria-pressed="${view==='list'}">${icon('list')} Список</button><button id="mapview" aria-pressed="${view==='map'}">${icon('map')} Карта</button></div><p id="error" role="alert"></p><div class="split" data-view="${view}"><section class="panel list"><div class="listhead"><h2>Реєстр</h2><span class="pill">${d.total}</span></div>${d.items.length?d.items.map(o=>`<button class="item" data-id="${o.id}"><span class="object-icon">${icon((o.manual_category||o.category)==='Промисловість'?'factory':'building')}</span><div class="item-body"><div class="meta">${badgeStatus(o.status)} ${E(o.manual_category||o.category||'Невідомий тип')}</div><strong>${o.priority?'★ ':''}${E(o.title||'Без назви')}</strong><span class="muted">${E(o.address||'Адреса невідома')}</span><div class="meta"><span>Дозвіл: ${E(o.issued||'невідомо')}</span><span>Стадія: ${E(o.stage)}</span>${o.next_action?`<span>Дія: ${E(o.next_action)}</span>`:''}</div></div><span class="chevron" aria-hidden="true">›</span></button>`).join(''):'<div class="empty">Немає об’єктів за вибраними фільтрами. Скиньте частину фільтрів або імпортуйте дані.</div>'}<div class="pager"><button id="prev" ${d.page<=1?'disabled':''}>Назад</button><small>Сторінка ${d.page}</small><button id="next" ${d.page*30>=d.total?'disabled':''}>Далі</button></div></section><section class="panel map"><div class="maphead"><strong>Карта об’єктів</strong><div class="muted">Оглядова офлайн-карта · без дорожньої деталізації</div></div><div id="mapcanvas"></div><div class="section"><div class="meta">${statuses.map((s,i)=>`<span style="color:${colors[i]}">● ${s}</span>`).join('')}</div><small>У всій вибірці без координат: ${d.missing}</small></div></section></div></div></div>`;
  document.querySelectorAll('[data-filter]').forEach(x=>x.addEventListener('change',()=>set(x.dataset.filter,x.type==='checkbox'?(x.checked?'1':''):x.multiple?[...x.selectedOptions].map(o=>o.value):x.value)));let sort=document.querySelector('[data-filter=sort]');sort.value=params.get('sort')||'issued';document.querySelectorAll('[data-queue]').forEach(x=>x.addEventListener('click',()=>set('queue',x.dataset.queue)));document.querySelectorAll('[data-id]').forEach(x=>x.addEventListener('click',()=>openObject(x.dataset.id)));form('search',b=>set('q',b.q));bind('more',()=>{filtersOpen=!filtersOpen;refresh()});bind('registry',registryScreen);bind('reset',()=>{params=new URLSearchParams();mapBounds=readMapBounds();refresh()});bind('pilot',()=>{params=new URLSearchParams();for(let x of ['Львівська','Вінницька','Київська'])params.append('region',x);for(let x of ['Склад/логістика','Промисловість'])params.append('category',x);refresh()});bind('savefilter',async()=>{let name=prompt('Назва набору');if(name){await api('filters',{name,query:params.toString()});refresh()}});el('saved').onchange=e=>{if(e.target.value){params=new URLSearchParams(e.target.value);mapBounds=readMapBounds(params.get('map_view'));refresh()}};bind('prev',()=>{params.set('page',d.page-1);refresh()});bind('next',()=>{params.set('page',d.page+1);refresh()});bind('listview',()=>{view='list';document.querySelector('.split').dataset.view=view;el('listview').setAttribute('aria-pressed','true');el('mapview').setAttribute('aria-pressed','false')});bind('mapview',()=>{view='map';document.querySelector('.split').dataset.view=view;el('listview').setAttribute('aria-pressed','false');el('mapview').setAttribute('aria-pressed','true')});bind('admin',admin);drawMap();loadMap();updateRegionalContacts(el('regionalstatus'), params.getAll('region'))}
 let regionalTimer;
 async function updateRegionalContacts(node,regions){
@@ -46,100 +46,76 @@ function registrySummary(run) {
  return 'Виберіть одну чи кілька областей. Якщо не вибрати жодної, пошук охопить всю Україну.';
 }
 async function registryScreen(){
- clearTimeout(registryTimer);
- root.innerHTML='<div class="card"><button id="registryback">← До об’єктів</button><h1>Пошук у ЄДЕССБ</h1><p>Strider сам завантажує офіційні відкриті дані. Знайдені об’єкти зберігаються в базі. Це архів, а не пошук у живому реєстрі: відсутність результатів не означає, що в реєстрі немає документа.</p><form id="registryform"><div class="chips">'+opts.registryRegions.map(r=>'<label><input type="checkbox" name="region" value="'+E(r)+'" '+(params.getAll('region').includes(r)?'checked':'')+'>'+E(r)+'</label>').join(' ')+'</div><button class="primary" type="submit">Шукати в реєстрі</button></form><p id="registrystatus" role="status"></p><button id="registryresults" hidden>Відкрити знайдені об’єкти</button></div>';
- root.querySelector('.card').insertAdjacentHTML('afterbegin','<section class="panel section"><h2>Свіжі записи між архівами</h2><p class="muted">Публічні картки ЄДЕССБ: до 10 сторінок за один запуск. Реєстрація документа не означає початок робіт. Міські МУО показуються окремо й не є дозволом.</p><div class="toolbar"><label>Від<input id="freshfrom" type="date" max="'+E(me.today)+'"></label><label>До<input id="freshto" type="date" max="'+E(me.today)+'"></label><button id="freshportal">Перевірити ЄДЕССБ</button><button id="freshmore" hidden>Продовжити сторінки</button><button id="freshchernihiv">МУО · Чернігів</button></div><p id="freshstatus" role="status"></p><div class="toolbar"><button id="freshobjects">Об’єкти з порталу</button><button id="muoobjects">Записи МУО</button></div></section>');
- const fresh=el('freshstatus'), start=el('freshfrom'), end=el('freshto');
- const newerMonth=new Date(me.today+'T12:00:00Z');
- newerMonth.setUTCDate(newerMonth.getUTCDate()-6);
- start.value=newerMonth.toISOString().slice(0,10);
- end.value=me.today;
- let freshTimer, freshError='';
- function freshSummary(job){
-  if(!job.id)return 'Ще не перевірено.';
-  const states={queued:'у черзі',running:'перевіряється',done:'готово',partial:'є ще сторінки',failed:'зупинено'};
-  return states[job.state]+' · '+job.discovered+' додано'+(job.incompatible?' · '+job.incompatible+' не вдалося звірити':'')+(job.error?' · '+job.error:'');
+ const selected=params.getAll('region');
+ root.innerHTML=`<div class="card">
+ <button id="registryback">← До об’єктів</button><h1>Оновлення ЄДЕССБ</h1>
+ <section class="panel section"><h2>Живий реєстр</h2>
+ <p>Області перевіряються по черзі від свіжих дат до старих. Якщо вибір порожній, перевіряється вся Україна.</p>
+ <form id="sweepform"><div class="chips">${opts.registryRegions.map(r=>`<label><input type="checkbox" name="region" value="${E(r)}" ${selected.includes(r)?'checked':''}>${E(r)}</label>`).join(' ')}</div>
+ <details><summary>Період і повна перевірка</summary><div class="toolbar">
+ <label>Від (необов’язково)<input type="date" name="first" max="${E(me.today)}"></label>
+ <label>До (необов’язково)<input type="date" name="last" max="${E(me.today)}"></label>
+ <label>Не зупинятися після збігів<input type="checkbox" name="exhaustive"></label>
+ </div></details><div class="toolbar"><button class="primary" id="sweeprun" type="submit">Оновити з живого реєстру</button>
+ <button type="button" id="sweepresume" hidden>Продовжити з місця зупинки</button>
+ <button type="button" id="freshobjects">Відкрити знайдені об’єкти</button></div></form>
+ <p id="sweepstatus" role="status">Перевіряю стан…</p><div id="sweepareas"></div></section>
+ <section class="panel section"><h2>Звіти</h2><label>Місяць звіту<select id="nationalmonth"><option value="">Усі місяці</option></select></label><div id="nationalreports"></div></section>
+ <details class="panel section"><summary>Історичний архів та додаткові об’єкти</summary>
+ <p>Архів доповнює старі періоди, але не замінює оновлення живого реєстру.</p>
+ <div class="toolbar"><button id="nationalrun">Імпортувати історичний архів</button><button id="freshchernihiv">Оновити додаткові об’єкти</button></div>
+ <p id="nationalstatus" role="status"></p><p id="extraStatus" role="status"></p></details></div>`;
+ const f=el('sweepform'), statusBox=el('sweepstatus'), month=el('nationalmonth');
+ let timer, active=null, reports=[], localError='', pollGeneration=0;
+ function leave(query){
+  pollGeneration++;clearTimeout(timer);
+  if(query!==undefined)params=new URLSearchParams(query);
+  return refresh();
  }
- async function loadFresh(request){
+ bind('registryback',()=>leave());
+ bind('freshobjects',()=>{const q=new URLSearchParams('feed=portal&sort=added');for(const r of active?.regions||[])if(active.regions.length<opts.registryRegions.length)q.append('region',r);return leave(q)});
+ function renderReports(){
+  const previous=month.value;
+  month.innerHTML='<option value="">Усі місяці</option>'+[...new Set(reports.map(r=>r.month))].map(m=>'<option>'+E(m)+'</option>').join('');
+  if([...month.options].some(o=>o.value===previous))month.value=previous;
+  el('nationalreports').innerHTML=reports.filter(r=>!month.value||r.month===month.value).map(r=>`<p><a href="/api/national-report/${r.run_id}">${E(r.filename)}</a> · ${r.kind==='live'?'Живий реєстр':'Архів'} · ${r.count} нових до звітів</p>`).join('')||'<p class="muted">Звітів немає.</p>';
+ }
+ month.onchange=renderReports;
+ async function update(endpoint,body){
+  if(!f.isConnected)return;
+  const epoch=++pollGeneration;
+  clearTimeout(timer);
   try{
-   if(request){await api('fresh',request);freshError=''}
-   const d=await api('fresh');
-   if(!fresh.isConnected)return;
-   fresh.textContent=(freshError?freshError+' · ':'')+'ЄДЕССБ: '+freshSummary(d.portal)+' | МУО: '+freshSummary(d.chernihiv);
-   el('freshportal').disabled=['queued','running'].includes(d.portal.state);
-   el('freshchernihiv').disabled=['queued','running'].includes(d.chernihiv.state);
-   el('freshmore').hidden=!['partial','failed'].includes(d.portal.state);
-   el('freshmore').onclick=()=>{start.value=d.portal.start;end.value=d.portal.end;loadFresh({provider:'portal',start:start.value,end:end.value,continue:true})};
-  }catch(e){if(fresh.isConnected){freshError=e.message;fresh.textContent=e.message}}
-  if(fresh.isConnected){clearTimeout(freshTimer);freshTimer=setTimeout(()=>loadFresh(),8000)}
+   if(endpoint){await api(endpoint,body);localError=''}
+   const [live,archive,extra]=await Promise.all([api('live-sweep'),api('national'),api('fresh')]);
+   if(!f.isConnected||epoch!==pollGeneration)return;
+   active=live.job;
+   const states={queued:'у черзі',running:'перевіряється',report:'зберігається звіт',paused:'призупинено',done:'завершено'};
+   const labels={queued:'очікує',running:'відкрита сторінка',overlap:'8 відомих поспіль',exhausted:'сторінки закінчилися'};
+   const current=active?.areas.find(a=>a.state==='running')||active?.areas.find(a=>a.state==='queued');
+   const complete=active?.areas.filter(a=>['overlap','exhausted'].includes(a.state)).length||0;
+   const added=active?.areas.reduce((n,a)=>n+a.new,0)||0;
+   const remain=live.due?Math.max(0,Math.ceil((Date.parse(live.due)-Date.now())/86400000)):null;
+   statusBox.textContent=(localError?localError+' · ':'')+(active?`Живий реєстр: ${states[active.state]||active.state} · ${complete}/${active.areas.length} областей · ${added} нових`:'Живого оновлення ще немає.')+
+    (current?` · ${current.region} · ${current.day} · стор. ${current.page}`:'')+
+    (active?.error?' · '+active.error:'')+(remain===null?'':` · до планового запуску ${remain} дн.`);
+   el('sweepareas').innerHTML=active&&active.areas.length?`<details><summary>Результати по областях</summary>${active.areas.map(a=>`<p>${E(a.region)} · ${E(labels[a.state]||a.state)} · ${a.new} нових · ${a.known} відомих${a.unresolved?' · '+a.unresolved+' не звірено':''}</p>`).join('')}</details>`:'';
+   el('sweeprun').disabled=!!active&&['queued','running','report','paused'].includes(active.state);
+   el('sweepresume').hidden=active?.state!=='paused';
+   reports=archive.reports||[];
+   renderReports();
+   el('nationalrun').disabled=!!archive.job&&['queued','running'].includes(archive.job.state);
+   el('nationalstatus').textContent=archive.job?registrySummary(archive.job):'';
+   el('freshchernihiv').disabled=['queued','running'].includes(extra.chernihiv?.state);
+   el('extraStatus').textContent=extra.chernihiv?.id?'Додаткові об’єкти: '+(extra.chernihiv.error||extra.chernihiv.discovered+' додано'):'';
+  }catch(e){if(f.isConnected&&epoch===pollGeneration){localError=e.message;statusBox.textContent=e.message}}
+  if(f.isConnected&&epoch===pollGeneration)timer=setTimeout(()=>update(),6500);
  }
- bind('freshportal',()=>loadFresh({provider:'portal',start:start.value,end:end.value}));
- bind('freshchernihiv',()=>loadFresh({provider:'chernihiv'}));
- function openFresh(query){clearTimeout(freshTimer);params=new URLSearchParams(query);return refresh()}
- bind('freshobjects',()=>openFresh('feed=portal&sort=added'));
- bind('muoobjects',()=>openFresh('source=chernihiv-muo&sort=issued'));
- loadFresh();
- root.querySelector('.card').insertAdjacentHTML('afterbegin','<section class="panel section"><h2>Вся Україна · оновлення та звіти</h2><p id="nationalstatus" role="status">Перевіряю стан бази…</p><div class="toolbar"><button id="nationalrun">Оновити всю Україну</button><label>Місяць звіту<select id="nationalmonth"><option value="">Усі місяці</option></select></label></div><div id="nationalreports"></div></section>');
- const national=el('nationalstatus'), month=el('nationalmonth'), run=el('nationalrun'), reports=el('nationalreports');
- let nationData, nationalTimer;
- function renderNational(){
-  const d=nationData;
-  const last=d.last;
-  const job=d.job;
-  const active=job&&['queued','running'].includes(job.state);
-  const period=last?.period;
-  const periodText=period?' · період у назві архіву: '+period.from+' — '+period.to:'';
-  national.textContent=(last?'Останнє успішне оновлення: '+new Date(last.completed).toLocaleDateString('uk-UA',{timeZone:'Europe/Kyiv'})+' · '+(d.days_left?'до автооновлення '+d.days_left+' дн.':'потрібне автооновлення')+periodText:'Першого звіту ще немає.')+(active||job?.state==='failed'?' · '+registrySummary(job):'');
-  run.disabled=!!active;
-  const old=month.value;
-  month.innerHTML='<option value="">Усі місяці</option>'+[...new Set(d.reports.map(r=>r.month))].map(m=>'<option>'+E(m)+'</option>').join('');
-  month.value=old;
-  if(month.selectedIndex<0)month.selectedIndex=0;
-  reports.innerHTML=d.reports.filter(r=>!month.value||r.month===month.value).map(r=>'<p><a href="/api/national-report/'+r.run_id+'">'+E(r.filename)+'</a> · '+r.count+' нових до звітів</p>').join('')||'<p class="muted">Звітів за цей період немає.</p>';
- }
- async function loadNational(start=false){
-  try{
-   const d=await api('national',start?{}:undefined);
-   if(!national.isConnected)return;
-   nationData=d;renderNational();
-  }catch(e){if(national.isConnected){national.textContent=e.message;run.disabled=false}}
-  if(national.isConnected){clearTimeout(nationalTimer);nationalTimer=setTimeout(()=>loadNational(),5000)}
- }
- month.onchange=()=>{if(nationData)renderNational()};
- run.onclick=()=>{run.disabled=true;loadNational(true)};
- loadNational();
- const f=el('registryform'), node=el('registrystatus'), button=el('registryresults');
- let resultRegions=null, generation=0;
- function current(epoch){return epoch===generation&&node.isConnected}
- function leave(){generation++;clearTimeout(registryTimer)}
- bind('registryback',()=>{leave();clearTimeout(freshTimer);clearTimeout(nationalTimer);return refresh()});
- async function check(id,epoch){
-  const r=await api('registry'+(id?'?id='+encodeURIComponent(id):''));
-  if(!current(epoch))return;
-  const regions=r.id?JSON.parse(r.regions):null;
-  const scope=regions===null?'':regions.length?regions.join(', '):'Уся Україна';
-  node.textContent=(scope?(epoch===0?'Попередній пошук: ':'Пошук: ')+scope+' · ':'')+registrySummary(r);
-  resultRegions=r.state==='done'?regions:null;
-  button.hidden=resultRegions===null;
-  if(resultRegions!==null)button.textContent=(epoch===0?'Попередні результати · ':'Відкрити об’єкти · ')+scope;
-  if(r.id&&(r.state==='queued'||r.state==='running')){
-   registryTimer=setTimeout(()=>check(r.id,epoch).catch(e=>{if(current(epoch))node.textContent=e.message}),2400);
-  }
- }
- f.onsubmit=async e=>{e.preventDefault();leave();const epoch=generation;
-  resultRegions=null;button.hidden=true;node.textContent='Запускаю пошук…';
-  try{
-   const j=await api('registry',{regions:new FormData(f).getAll('region')});
-   if(current(epoch))await check(j.id,epoch);
-  }catch(e){if(current(epoch))node.textContent=e.message}
- };
- bind('registryresults',()=>{
-  if(resultRegions===null)return;
-  leave();params=new URLSearchParams();
-  for(const r of resultRegions)params.append('region',r);
-  params.set('source','edessb');return refresh()
- });
- try{await check(undefined,0)}catch(e){if(current(0))node.textContent=e.message}
+ f.onsubmit=e=>{e.preventDefault();const form=new FormData(f);update('live-sweep',{regions:form.getAll('region'),first:form.get('first'),last:form.get('last'),exhaustive:form.has('exhaustive')})};
+ bind('sweepresume',()=>update('live-sweep',{resume:true}));
+ bind('nationalrun',()=>update('national',{}));
+ bind('freshchernihiv',()=>update('fresh',{provider:'chernihiv'}));
+ update();
 }
 function readMapBounds(raw){
  const b=Array.isArray(raw)?raw:(typeof raw==='string'?raw.split(',').map(Number):[]);
@@ -229,6 +205,16 @@ function drawMap(){
  const bounds=mapBounds,[south,west,north,east]=bounds;
  const X=x=>40+(x-west)/(east-west)*520,Y=y=>360-(y-south)/(north-south)*320;
  m.innerHTML=`<svg viewBox="0 0 600 400" role="img" aria-label="Координатна схема України"><defs><clipPath id="mapclip"><rect x="40" y="40" width="520" height="320"/></clipPath></defs><rect x="40" y="40" width="520" height="320" fill="#1d232e" stroke="#3f4551"/><g clip-path="url(#mapclip)"><path fill="#323b43" stroke="#69747e" stroke-width="1" fill-rule="evenodd" d="${land.map(r=>r.map(([lon,lat],i)=>(i?'L':'M')+X(lon).toFixed(1)+' '+Y(lat).toFixed(1)).join(' ')+' Z').join(' ')}"/>${[['Львів',49.84,24.03],['Вінниця',49.23,28.47],['Київ',50.45,30.52],['Одеса',46.48,30.73],['Дніпро',48.46,35.05],['Харків',49.99,36.23]].map(([n,lat,lon])=>`<text x="${X(lon)+9}" y="${Y(lat)-7}" font-size="11" fill="#ccd1dc">${n}</text>`).join('')}</g>${Array.from({length:7},(_,i)=>`<path d="M40 ${40+i*53.3}H560" stroke="#434b58"/><text x="4" y="${44+i*53.3}" font-size="11" fill="#aeb6c7">${(north-i*(north-south)/6).toFixed(1)}°</text>`).join('')}${Array.from({length:8},(_,i)=>`<path d="M${40+i*74.28} 40V360" stroke="#434b58"/><text x="${28+i*74.28}" y="380" font-size="11" fill="#aeb6c7">${(west+i*(east-west)/7).toFixed(1)}°</text>`).join('')}<g id="viewportMarkers"></g></svg><div class="section"><div class="toolbar"><button id="zoomIn" aria-label="Збільшити масштаб">＋</button><button id="zoomOut" aria-label="Зменшити масштаб">−</button><small>Перетягніть, щоб змістити карту.</small></div><p id="viewportStatus" role="status"></p><label>Межі: південь, захід, північ, схід<input id="bbox" value="${E(bounds.join(','))}"></label><div class="toolbar"><button id="area">Фільтрувати список цією ділянкою</button><button id="areaReset">Уся Україна</button></div><div id="cluster"></div></div>`;
+ // The map draws the same marker for every source; source remains on record details.
+ m.querySelector('svg').setAttribute('role','group');
+ const missingOnly=params.has('no_coords');
+ el('viewportStatus').insertAdjacentHTML('afterend',
+  '<div class="toolbar"><small>Без координат об’єкт залишається у списку. Точку за центром населеного пункту не підставляємо.</small><button id="mapMissing" type="button" aria-pressed="'+missingOnly+'">'+(missingOnly?'Показати всі об’єкти':'Показати об’єкти без координат')+'</button></div>');
+ bind('mapMissing',()=>{
+  params.delete('bbox'); // A null coordinate cannot be inside a filtered viewport.
+  view='list';
+  return set('no_coords',missingOnly?'':'1');
+ });
  bind('zoomIn',()=>zoomMap(.6));bind('zoomOut',()=>zoomMap(1.5));
  const svg=m.querySelector('svg');
  let drag=null;

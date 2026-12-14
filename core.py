@@ -61,9 +61,11 @@ def init(c):
  c.execute('CREATE INDEX IF NOT EXISTS idx_participants_document ON participants(document_id,version_id)')
  for category in ('Склад/логістика','Промисловість','Комерція','Житло','Інфраструктура','Інше','Невідомо'):
   c.execute('INSERT OR IGNORE INTO dictionaries VALUES(?,?)',('category',category))
- from edessb_details import fresh_schema
- fresh_schema(c)
- c.execute('PRAGMA user_version=4');c.commit()
+ if 'kind' not in {r[1] for r in c.execute('PRAGMA table_info(registry_runs)')}:
+  c.execute("ALTER TABLE registry_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'archive'")
+ from edessb_details import fresh_schema,sweep_schema
+ fresh_schema(c);sweep_schema(c)
+ c.execute('PRAGMA user_version=5');c.commit()
 def password(p,salt=None):
  salt=salt or secrets.token_hex(16);return salt+'$'+hashlib.pbkdf2_hmac('sha256',p.encode(),salt.encode(),250000).hex()
 def check_password(p,stored):return hmac.compare_digest(password(p,stored.split('$')[0]),stored)

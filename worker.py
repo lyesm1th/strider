@@ -70,7 +70,7 @@ def reports_dir():
  return Path(os.environ.get('STRIDER_REPORTS',str(DB.parent/'reports')))
 
 def national_status(c):
- row=c.execute('SELECT * FROM national_reports ORDER BY completed DESC,run_id DESC LIMIT 1').fetchone()
+ row=c.execute("SELECT n.* FROM national_reports n JOIN registry_runs r ON r.id=n.run_id WHERE r.kind='archive' ORDER BY completed DESC,run_id DESC LIMIT 1").fetchone()
  last=dict(row) if row else None
  if last:last['period']=json.loads(last['period'] or 'null')
  due_before=dt.datetime.now(dt.timezone.utc)
@@ -78,7 +78,7 @@ def national_status(c):
  import math
  return {'last':last,'due':due.isoformat() if due else None,'days_left':max(0,math.ceil((due-due_before).total_seconds()/86400)) if due else 0}
 
-def make_report(c, jid, sha, period, coverage):
+def make_report(c, jid, sha, period, coverage,*,sweep=None,regions=None,area_results=None):
  # Append an immutable baseline or delta; each object appears in one report.
  import gzip
  directory=reports_dir()
@@ -90,16 +90,22 @@ def make_report(c, jid, sha, period, coverage):
  tmp=dest.with_suffix('.tmp')
  c.execute('BEGIN IMMEDIATE')
  try:
+  condition=''
+  args=()
+  if sweep is not None:
+   condition=" AND o.id IN (SELECT ld.object_id FROM live_sweep_seen ls JOIN documents ld ON ld.official_id=ls.number AND ld.source='edessb' WHERE ls.sweep=? AND ls.result='new')"
+   args=(sweep,)
   cur=c.execute('''SELECT id,official_id,title,address,region,locality,category,work_type,consequence,lat,lon,created,added_month
    FROM objects o WHERE source='edessb' AND merged_into IS NULL
-   AND NOT EXISTS(SELECT 1 FROM national_report_objects m WHERE m.object_id=o.id)
-   ORDER BY id''')
+   AND NOT EXISTS(SELECT 1 FROM national_report_objects m WHERE m.object_id=o.id)'''+condition+' ORDER BY id',args)
   count=0
   c.execute('INSERT INTO national_reports VALUES(?,?,?,?,?,?,?)',(jid,stamp,month,name,sha,0,json.dumps(period)))
   with gzip.open(tmp,'wt',encoding='utf-8',newline='\n') as out:
    def line(row):out.write(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n')
    line({'schema':'strider/ukraine-v1','run_id':jid,'month':month,'generated':stamp,
-    'archive_sha256':sha,'archive_period':period,'source_periods':coverage,'scope':'UA'})
+    'archive_sha256':sha if sweep is None else None,'archive_period':period if sweep is None else None,
+    'source_periods':coverage,'scope':'UA' if regions is None else regions,
+    'feed':'archive' if sweep is None else 'public-live','area_results':area_results})
    for row in cur:
     obj=dict(row); oid=obj.pop('id')
     obj['documents']=[json.loads(d[0]) for d in c.execute(
@@ -122,10 +128,10 @@ def registry_tick(c,auto,*,history=True):
  from edessb import HISTORY,archive,process
  with lock('registry:edessb'):
   # Only one worker owns this lock, including across launcher restarts.
-  c.execute("UPDATE registry_runs SET state='queued',updated=? WHERE state='running'",(now(),));c.commit()
-  job=c.execute("SELECT * FROM registry_runs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
+  c.execute("UPDATE registry_runs SET state='queued',updated=? WHERE state='running' AND kind='archive'",(now(),));c.commit()
+  job=c.execute("SELECT * FROM registry_runs WHERE state='queued' AND kind='archive' ORDER BY id LIMIT 1").fetchone()
   if not job and auto:
-   last=c.execute("SELECT updated,state FROM registry_runs WHERE regions='[]' ORDER BY id DESC LIMIT 1").fetchone()
+   last=c.execute("SELECT updated,state FROM registry_runs WHERE kind='archive' AND regions='[]' ORDER BY id DESC LIMIT 1").fetchone()
    retry_ready=not last or last['state']!='failed' or dt.datetime.fromisoformat(last['updated'])+dt.timedelta(hours=1)<=dt.datetime.now(dt.timezone.utc)
    if not national_status(c)['days_left'] and retry_ready:
     cursor=c.execute("INSERT INTO registry_runs(regions,state,requested,updated,auto) VALUES('[]','queued',?,?,1)",(now(),now()))
@@ -176,17 +182,57 @@ def registry_tick(c,auto,*,history=True):
    msg=('Джерело відповіло HTTP '+str(e.code) if isinstance(e,HTTPError) else 'Не вдалося зв’язатися з порталом відкритих даних' if isinstance(e,URLError) else str(e)[:180])
    write('failed',error=msg)
 
+def live_schedule(c,auto):
+ from edessb_details import sweep_tick,sweep_status,sweep_request
+ with lock('registry:public-pages'):
+  d=sweep_status(c)
+  if d['due'] is None:
+   historical=c.execute("SELECT max(n.completed) FROM national_reports n JOIN registry_runs r ON r.id=n.run_id WHERE r.kind='archive'").fetchone()[0]
+   c.execute('INSERT OR IGNORE INTO live_schedule_anchor VALUES(1,?)',(historical or now(),));c.commit()
+   d=sweep_status(c)
+  job=d['job']
+  if job and job['state']=='report':
+   if job['retry_after'] and job['retry_after']>now():return False
+   jid=job['report_id']
+   if jid is None:
+    cur=c.execute("INSERT INTO registry_runs(regions,state,requested,updated,kind) VALUES(?,'report',?,?,'live')",
+                  (json.dumps(job['regions'],ensure_ascii=False),job['requested'],now()))
+    jid=cur.lastrowid
+    c.execute('UPDATE live_sweeps SET report_id=? WHERE id=?',(jid,job['id']));c.commit()
+   area_info=job['areas']
+   try:
+    if not c.execute('SELECT 1 FROM national_reports WHERE run_id=?',(jid,)).fetchone():
+     period={'from':job['first'],'to':job['last']}
+     make_report(c,jid,'',period,[period],sweep=job['id'],regions=job['regions'],area_results=area_info)
+    stamp=now()
+    c.execute("UPDATE registry_runs SET state='done',updated=? WHERE id=?",(stamp,jid))
+    c.execute("UPDATE live_sweeps SET state='done',completed=?,stamped=?,error=NULL,retry_after=NULL WHERE id=?",(stamp,stamp,job['id']))
+    c.commit()
+   except (OSError,sqlite3.Error) as e:
+    c.rollback()
+    c.execute("UPDATE live_sweeps SET error=?,stamped=?,retry_after=? WHERE id=?",('Не вдалося зберегти файл звіту: '+type(e).__name__,now(),(dt.datetime.now(dt.timezone.utc)+dt.timedelta(minutes=5)).isoformat(),job['id']))
+    c.commit()
+   return True
+  if auto and (not job or job['state']=='done'):
+   if d['due'] and d['due']<=now():
+    sweep_request(c)
+  return sweep_tick(c)
+
 def main():
  p=argparse.ArgumentParser();p.add_argument('--config',default='sources.json');p.add_argument('--once',action='store_true');p.add_argument('--no-backup',action='store_true');p.add_argument('--backup-dir',default='backups');p.add_argument('--retention',type=int,default=30);a=p.parse_args();c=connect();init(c)
  while True:
   conf=json.loads(Path(a.config).read_text(encoding='utf-8')) if Path(a.config).exists() else {}
-  try:registry_tick(c,conf.get("edessb_registry",{}).get("enabled",True))
-  except RuntimeError:pass
-  from edessb_details import fresh_tick,regional_tick
-  try:
-   with lock('registry:public-pages'):
-    if not fresh_tick(c):regional_tick(c)
-  except (RuntimeError,sqlite3.Error):c.rollback()
+  try:busy=live_schedule(c,conf.get("edessb_registry",{}).get("enabled",True))
+  except (RuntimeError,sqlite3.Error):c.rollback();busy=False
+  # Archive import remains an explicit historical action, not a live update.
+  if not busy:
+   try:registry_tick(c,False)
+   except RuntimeError:pass
+   from edessb_details import fresh_tick,regional_tick
+   try:
+    with lock('registry:public-pages'):
+     if not fresh_tick(c):regional_tick(c)
+   except (RuntimeError,sqlite3.Error):c.rollback()
   for name,cfg in conf.items():
    if name=="edessb_registry":continue
    c.execute('INSERT INTO sources(name,url,interval_hours,enabled) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET url=excluded.url,interval_hours=excluded.interval_hours,enabled=excluded.enabled',(name,cfg['url'],max(1,int(cfg.get('interval_hours',24))),int(bool(cfg.get('enabled')))));c.commit()

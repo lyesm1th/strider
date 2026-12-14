@@ -282,7 +282,7 @@ class LiveList(HTMLParser):
             absolute=urljoin(BASE,a.get('href',''))
             u=urlsplit(absolute)
             self.link=absolute if u.scheme=='https' and u.netloc=='e-construction.gov.ua' and not u.query and LIVE_DETAIL_PATH.fullmatch(u.path) else None
-        elif tag=='a' and a.get('aria-label')=='Next' and 'page=' in a.get('filter-user',''):
+        elif tag=='a' and a.get('aria-label')=='Next' and re.search(r'(?:^|#)page[=-][1-9][0-9]*(?:#|$)',a.get('filter-user','')):
             self.next=True
         elif tag=='h3' and self.link and 'opendata__name' in classes:self.name=[]
     def handle_data(self,s):
@@ -302,7 +302,7 @@ class LiveList(HTMLParser):
 def parse_live_list(markup):
     p=LiveList();p.feed(markup)
     all_text=text(' '.join(p.parts))
-    empty=bool(re.search(r'\b0 записів\b|записів не знайдено|немає записів',all_text,re.I))
+    empty=bool(re.search(r'\b0 записів\b|нічого не знайдено|записів не знайдено|немає записів',all_text,re.I))
     if not p.rows and not empty:raise ValueError('Не вдалося підтвердити список реєстру')
     return list(p.rows.items()),p.next if p.rows else False
 
@@ -454,4 +454,178 @@ def fresh_tick(c,loader=None):
         c.rollback()
         write(state='failed',error=f'Джерело відповіло HTTP {e.code}' if isinstance(e,HTTPError)
               else str(e)[:160] if isinstance(e,ValueError) else 'Джерело тимчасово недоступне')
+    return True
+
+# Regional chronological sweep. Each server date bucket is processed newest first.
+# Official UI filter 311 is public oblast text; 306 is public registration date.
+REGION_REPEAT_STOP=8
+
+def oblast_url(region,day,page=1):
+    from urllib.parse import quote
+    if region not in REGIONS:raise ValueError('Невідома область')
+    base=live_url(day,day,page)
+    return base.replace(f'/filter=306_{day}_{day}',f'/filter=311_{quote(region,safe="")},306_{day}_{day}',1)
+
+def sweep_schema(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS live_sweeps(
+      id INTEGER PRIMARY KEY, requested TEXT NOT NULL, first TEXT NOT NULL, last TEXT NOT NULL,
+      regions TEXT NOT NULL, full INTEGER NOT NULL, exhaustive INTEGER NOT NULL,
+      state TEXT NOT NULL, error TEXT, completed TEXT, report_id INTEGER,
+      stamped TEXT NOT NULL, retry_after TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS live_sweep_areas(
+      sweep INTEGER NOT NULL REFERENCES live_sweeps(id), seq INTEGER NOT NULL, region TEXT NOT NULL,
+      day TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 1, offset INTEGER NOT NULL DEFAULT 0,
+      listing TEXT, fingerprint TEXT, next_page INTEGER NOT NULL DEFAULT 0,
+      repeats INTEGER NOT NULL DEFAULT 0, new INTEGER NOT NULL DEFAULT 0,
+      known INTEGER NOT NULL DEFAULT 0, other INTEGER NOT NULL DEFAULT 0,
+      unresolved INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'queued',
+      PRIMARY KEY(sweep,region))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS live_sweep_seen(
+      sweep INTEGER NOT NULL,region TEXT NOT NULL,number TEXT NOT NULL,result TEXT NOT NULL,
+      PRIMARY KEY(sweep,region,number))""")
+    c.execute("CREATE TABLE IF NOT EXISTS live_schedule_anchor(id INTEGER PRIMARY KEY CHECK(id=1), started TEXT NOT NULL)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_sweep_new ON live_sweep_seen(sweep,result,number)")
+
+def sweep_status(c):
+    sweep_schema(c)
+    r=c.execute('SELECT * FROM live_sweeps ORDER BY id DESC LIMIT 1').fetchone()
+    if r:
+        active=dict(r)
+        active['regions']=json.loads(r['regions'])
+        active['areas']=[dict(a) for a in c.execute(
+            'SELECT region,state,day,page,repeats,new,known,other,unresolved FROM live_sweep_areas WHERE sweep=? ORDER BY seq',(r['id'],))]
+    else:active=None
+    last=c.execute("SELECT id,first,last,completed,report_id FROM live_sweeps WHERE full=1 AND state='done' ORDER BY id DESC LIMIT 1").fetchone()
+    anchor=c.execute('SELECT started FROM live_schedule_anchor WHERE id=1').fetchone()
+    basis=last['completed'] if last else anchor[0] if anchor else None
+    due=(dt.datetime.fromisoformat(basis)+dt.timedelta(days=30)).isoformat() if basis else None
+    return {'job':active,'last_full':dict(last) if last else None,'due':due,'today':today()}
+
+def sweep_request(c,regions=(),first=None,last=None,*,exhaustive=False,resume=False):
+    import datetime as dt
+    if not isinstance(regions,(list,tuple)) or any(r not in REGIONS for r in regions):raise ValueError('Невідома область')
+    if not isinstance(exhaustive,bool):raise ValueError('Невідомий режим')
+    selection=list(dict.fromkeys(regions)) or list(REGIONS)
+    sweep_schema(c)
+    c.execute('BEGIN IMMEDIATE')
+    current=c.execute("""SELECT * FROM live_sweeps WHERE state IN ('queued','running','report','paused') ORDER BY id LIMIT 1""").fetchone()
+    if current:
+        if current['state']=='paused' and resume:
+            c.execute("UPDATE live_sweeps SET state='queued',error=NULL,retry_after=NULL,stamped=? WHERE id=?",(now(),current['id']))
+        c.commit()
+        return sweep_status(c)
+    dt_last=dt.date.fromisoformat(last or today())
+    if first:
+        dt_first=dt.date.fromisoformat(first)
+    else:
+        # A later automatic catch-up does not silently discard days when the PC was off.
+        prior=c.execute("SELECT last FROM live_sweeps WHERE full=1 AND state='done' ORDER BY id DESC LIMIT 1").fetchone()
+        dt_first=dt_last-dt.timedelta(days=29)
+        if prior:dt_first=min(dt_first,dt.date.fromisoformat(prior['last']))
+        else:
+            archive=c.execute("SELECT n.period FROM national_reports n JOIN registry_runs r ON r.id=n.run_id WHERE r.kind='archive' ORDER BY n.completed DESC LIMIT 1").fetchone()
+            if archive and archive['period']:
+                period=json.loads(archive['period'])
+                if isinstance(period,dict) and period.get('to'):
+                    dt_first=min(dt_first,dt.date.fromisoformat(period['to'])+dt.timedelta(days=1))
+    if dt_last<dt_first or dt_last>dt.date.fromisoformat(today()) or dt_first<dt.date(2020,7,6):
+        raise ValueError('Виберіть чинний період державного реєстру')
+    stamp=now()
+    jid=c.execute("""INSERT INTO live_sweeps(requested,first,last,regions,full,exhaustive,state,stamped)
+                    VALUES(?,?,?,?,?,?,'queued',?)""",
+                 (stamp,dt_first.isoformat(),dt_last.isoformat(),json.dumps(selection,ensure_ascii=False),
+                  int(len(selection)==len(REGIONS)),int(exhaustive),stamp)).lastrowid
+    c.executemany("INSERT INTO live_sweep_areas(sweep,seq,region,day) VALUES(?,?,?,?)",
+                  ((jid,seq,region,dt_last.isoformat()) for seq,region in enumerate(selection)))
+    c.commit()
+    return sweep_status(c)
+
+def sweep_tick(c,loader=None):
+    # Consume cached matches, day transitions and completed regions without delay.
+    # At most one network request per worker cycle, even when many items match.
+    load=loader or (lambda url:open_public(url,{'e-construction.gov.ua'}))
+    did_fetch=False
+    def fetch_once(url):
+        nonlocal did_fetch
+        did_fetch=True
+        return load(url)
+    did_work=False
+    for _ in range(32):
+        progressed=_sweep_step(c,fetch_once)
+        did_work=did_work or progressed
+        if not progressed or did_fetch:break
+    return did_work
+
+def _sweep_step(c,loader):
+    from core import ingest,digest
+    sweep_schema(c)
+    r=c.execute("""SELECT * FROM live_sweeps WHERE state IN ('queued','running')
+                  OR (state='paused' AND retry_after<=?) ORDER BY id LIMIT 1""",(now(),)).fetchone()
+    if not r:return False
+    area=c.execute("""SELECT * FROM live_sweep_areas WHERE sweep=? AND state IN ('queued','running') ORDER BY seq LIMIT 1""",(r['id'],)).fetchone()
+    if not area:
+        c.execute("UPDATE live_sweeps SET state='report',stamped=?,error=NULL,retry_after=NULL WHERE id=?",(now(),r['id']));c.commit()
+        return True
+    def store(**fields):
+        if fields:c.execute('UPDATE live_sweep_areas SET '+','.join(k+'=?' for k in fields)+' WHERE sweep=? AND region=?',
+                            (*fields.values(),r['id'],area['region']))
+        c.execute("UPDATE live_sweeps SET state='running',stamped=?,error=NULL,retry_after=NULL WHERE id=?",(now(),r['id']))
+        c.commit()
+    load=loader or (lambda url:open_public(url,{'e-construction.gov.ua'}))
+    def advance():
+        if area['next_page']:
+            store(page=area['page']+1,listing=None,offset=0,next_page=0,state='running')
+        else:
+            previous=(dt.date.fromisoformat(area['day'])-dt.timedelta(days=1)).isoformat()
+            store(day=previous if previous>=r['first'] else area['day'],page=1,listing=None,fingerprint=None,
+                  offset=0,next_page=0,state='running' if previous>=r['first'] else 'exhausted')
+    try:
+        if area['listing'] is None:
+            page,nxt=parse_live_list(load(oblast_url(area['region'],area['day'],area['page'])))
+            fp=digest(page)
+            if page and fp==area['fingerprint']:raise ValueError('Портал повторив сторінку; повноту не підтверджено')
+            store(listing=json.dumps(page),fingerprint=fp,next_page=int(nxt),offset=0,state='running')
+            return True
+        page=json.loads(area['listing'])
+        if area['offset']>=len(page):
+            advance();return True
+        number,url=page[area['offset']]
+        same=c.execute('SELECT 1 FROM live_sweep_seen WHERE sweep=? AND region=? AND number=?',(r['id'],area['region'],number)).fetchone()
+        if same:
+            # A listing pagination repeat is not a second known document.
+            store(offset=area['offset']+1);return True
+        local=c.execute("""SELECT o.region,d.issued,(SELECT min(received) FROM versions WHERE document_id=d.id) AS known_since FROM documents d JOIN objects o ON o.id=d.object_id
+                           WHERE d.source='edessb' AND d.official_id=?""",(number,)).fetchone()
+        added=0
+        if local:
+            # Only same-area, same-day records already present before this sweep count.
+            outcome=('known' if local['region']==area['region'] and local['issued']==area['day']
+                     and local['known_since'] and local['known_since']<r['requested'] else 'other')
+        else:
+            # A nonmatching or unparseable detail must break the streak.
+            markup=load(url)
+            try:row=parse_live_permit(number,url,markup,area['day'],area['day'])
+            except ValueError:row=None;outcome='unresolved'
+            else:outcome='other'
+            if row and not row['region']:outcome='unresolved'
+            elif row and row['region']==area['region']:
+                stats=ingest(c,'edessb',[row],period='Публічна картка · область')
+                if stats['objects'] or stats['versions']:
+                    added=1;outcome='new'
+                c.execute("INSERT OR IGNORE INTO fresh_documents VALUES('edessb',?,?)",(number,now()))
+        c.execute('INSERT INTO live_sweep_seen VALUES(?,?,?,?)',(r['id'],area['region'],number,outcome))
+        streak=area['repeats']+1 if outcome=='known' else 0
+        stop=(streak>=REGION_REPEAT_STOP and not r['exhaustive'])
+        store(offset=area['offset']+1,repeats=streak,new=area['new']+added,known=area['known']+int(outcome=='known'),
+              other=area['other']+int(outcome=='other'),unresolved=area['unresolved']+int(outcome=='unresolved'),
+              state='overlap' if stop else 'running')
+    except (OSError,ValueError) as e:
+        c.rollback()
+        stamp=now()
+        delay=3600 if isinstance(e,HTTPError) and e.code in (403,429,503) else 900
+        # A blocked/changed source is not evidence of coverage.
+        retry=_after(stamp,delay) if isinstance(e,OSError) else None
+        c.execute("UPDATE live_sweeps SET state='paused',stamped=?,error=?,retry_after=? WHERE id=?",
+          (stamp,f'ЄДЕССБ: HTTP {e.code}' if isinstance(e,HTTPError) else str(e)[:180],retry,r['id']))
+        c.commit()
     return True

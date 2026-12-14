@@ -197,6 +197,14 @@ class Handler(BaseHTTPRequestHandler):
    if path=='/api/logout' and post:
     token=SimpleCookie(self.headers.get('Cookie',''))['sid'].value;c.execute('DELETE FROM sessions WHERE token=?',(token,));c.commit();return self.send(200,{'ok':True},headers={'Set-Cookie':'sid=; Max-Age=0; Path=/'})
    if path=='/api/me':return self.send(200,dict(u)|{'demo':os.environ.get('STRIDER_DEMO')=='1','today':today()})
+   if path=='/api/live-sweep':
+    from edessb_details import sweep_request,sweep_status
+    if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})
+    if post:
+     b=self.body()
+     return self.send(202,sweep_request(c,b.get('regions',[]),b.get('first'),b.get('last'),
+                exhaustive=b.get('exhaustive',False),resume=b.get('resume') is True))
+    return self.send(200,sweep_status(c))
    if path=='/api/fresh':
     from edessb_details import fresh_request,fresh_status
     if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})
@@ -211,13 +219,13 @@ class Handler(BaseHTTPRequestHandler):
     if post:
      self.body()
      c.execute('BEGIN IMMEDIATE')
-     pending=c.execute("SELECT id FROM registry_runs WHERE regions='[]' AND state IN ('queued','running') ORDER BY id DESC LIMIT 1").fetchone()
+     pending=c.execute("SELECT id FROM registry_runs WHERE kind='archive' AND regions='[]' AND state IN ('queued','running') ORDER BY id DESC LIMIT 1").fetchone()
      if not pending:
       c.execute("INSERT INTO registry_runs(regions,state,requested,updated) VALUES('[]','queued',?,?)",(now(),now()))
      c.commit()
-    job=c.execute("SELECT * FROM registry_runs WHERE regions='[]' ORDER BY id DESC LIMIT 1").fetchone()
+    job=c.execute("SELECT * FROM registry_runs WHERE kind='archive' AND regions='[]' ORDER BY id DESC LIMIT 1").fetchone()
     state['job']=dict(job)|{'stats':json.loads(job['stats'] or '{}')} if job else None
-    rows=c.execute('SELECT run_id,month,filename,count,completed FROM national_reports ORDER BY completed DESC,run_id DESC')
+    rows=c.execute('SELECT n.run_id,n.month,n.filename,n.count,n.completed,r.kind,r.regions FROM national_reports n JOIN registry_runs r ON r.id=n.run_id ORDER BY completed DESC,run_id DESC')
     state['reports']=[dict(r) for r in rows]
     return self.send(200,state)
    if path.startswith('/api/national-report/') and not post:
@@ -251,12 +259,12 @@ class Handler(BaseHTTPRequestHandler):
      if not isinstance(regions,list) or len(regions)>len(REGIONS) or any(not isinstance(r,str) or r not in REGIONS for r in regions):raise ValueError('Виберіть області зі списку')
      scope=json.dumps(sorted(set(regions)),ensure_ascii=False)
      c.execute('BEGIN IMMEDIATE')
-     r=c.execute("SELECT id FROM registry_runs WHERE regions=? AND state IN ('queued','running') ORDER BY id DESC LIMIT 1",(scope,)).fetchone()
+     r=c.execute("SELECT id FROM registry_runs WHERE kind='archive' AND regions=? AND state IN ('queued','running') ORDER BY id DESC LIMIT 1",(scope,)).fetchone()
      if not r:r={'id':c.execute("INSERT INTO registry_runs(regions,state,requested,updated) VALUES(?,'queued',?,?)",(scope,now(),now())).lastrowid}
      c.commit()
      return self.send(202,dict(r))
     ident=qs.get('id',[None])[0]
-    r=c.execute('SELECT * FROM registry_runs WHERE id=?',(ident,)).fetchone() if ident else c.execute('SELECT * FROM registry_runs ORDER BY id DESC LIMIT 1').fetchone()
+    r=c.execute("SELECT * FROM registry_runs WHERE kind='archive' AND id=?",(ident,)).fetchone() if ident else c.execute("SELECT * FROM registry_runs WHERE kind='archive' ORDER BY id DESC LIMIT 1").fetchone()
     return self.send(200,dict(r)|{'stats':json.loads(r['stats'] or '{}')} if r else {})
    if path=='/api/map' and not post:return self.send(200,map_results(c,qs,u))
    if path in ('/api/objects','/api/export') and not post:
