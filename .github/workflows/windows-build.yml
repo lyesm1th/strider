@@ -6,8 +6,12 @@ on:
     paths:
       - 'Strider-v0.3.3-build-source.zip'
       - 'version.json'
+      - '.github/workflows/windows-build.yml'
 permissions:
   contents: write
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
 concurrency:
   group: strider-windows
   cancel-in-progress: false
@@ -32,6 +36,22 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
+      - name: Fix Windows test connection lifetime
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          p = Path("test_launcher.py")
+          s = p.read_text(encoding="utf-8")
+          old = "with sqlite3.connect(path) as c:"
+          new = "with closing(sqlite3.connect(path)) as c:"
+          if old in s:
+              assert s.count(old) == 1, "Unexpected test source"
+              s = s.replace("import datetime as dt", "from contextlib import closing\nimport datetime as dt", 1).replace(old, new, 1)
+              p.write_text(s, encoding="utf-8")
+          else:
+              assert new in s, "Unknown test source"
+          '@ | python -
       - name: Install compiler on build runner only
         run: choco install innosetup --yes --no-progress
       - name: Unit tests
