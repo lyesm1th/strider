@@ -1,0 +1,76 @@
+name: Strider Windows public release
+on:
+  push:
+    branches: [main]
+    paths: [version.json, .github/workflows/strider-public-release.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: strider-stable-release
+  cancel-in-progress: false
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -q
+      - run: python http_test.py
+      - run: node --check static/ui.js
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - run: python build/build_windows.py --work wbuild
+      - run: python build/smoke_windows.py wbuild/output/Strider-Setup.exe
+      - run: python build/package_public_update.py wbuild/output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Strider-Windows-release
+          path: |
+            wbuild/output/Strider-Setup.exe
+            wbuild/output/Strider-Setup.sha256
+            wbuild/output/Strider-App.zip
+            wbuild/output/Strider-App.sha256
+          if-no-files-found: error
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: [checks, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Strider-Windows-release
+          path: output
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          version="$(python -c 'import json; print(json.load(open("version.json"))["version"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          (cd output && sha256sum -c Strider-App.sha256 && sha256sum -c Strider-Setup.sha256)
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "Version already published; refusing to replace content."
+            exit 0
+          fi
+          gh release create "v$version" output/Strider-Setup.exe output/Strider-Setup.sha256 output/Strider-App.zip output/Strider-App.sha256 \
+            --target "$GITHUB_SHA" --latest --title "Strider $version" \
+            --notes "Публічний Windows-інсталятор і перевірений пакет оновлення. Локальна база та налаштування не входять до пакета."
