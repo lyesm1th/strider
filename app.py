@@ -3,7 +3,7 @@ from edessb import REGIONS
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import urlparse,parse_qs
 from http.cookies import SimpleCookie
-import argparse,traceback
+import argparse,traceback,math
 ROOT=Path(__file__).resolve().parent
 
 def query(c,p,user):
@@ -34,7 +34,7 @@ def query(c,p,user):
     if vals(k+'_'+suff):ds.append('d.issued'+op+'?');da.append(vals(k+'_'+suff)[0])
    if ds:add('EXISTS(SELECT 1 FROM documents d WHERE d.object_id=o.id AND '+' AND '.join(ds)+')',*da)
   elif vals(k):add(f'EXISTS(SELECT 1 FROM documents d WHERE d.object_id=o.id AND d.{k} IN ('+','.join('?' for i in vals(k))+'))',*vals(k))
- if vals('no_coords'):add('coalesce(o.manual_lat,o.lat) IS NULL')
+ if vals('no_coords'):add('(coalesce(o.manual_lat,o.lat) IS NULL OR coalesce(o.manual_lon,o.lon) IS NULL)')
  if vals('no_contact'):add('NOT EXISTS(SELECT 1 FROM documents d JOIN participants p ON p.document_id=d.id JOIN contacts t ON t.company_id=p.company_id WHERE d.object_id=o.id)')
  if vals('unknown_date'):add('NOT EXISTS(SELECT 1 FROM documents d WHERE d.object_id=o.id AND d.issued IS NOT NULL)')
  if vals('queue'):
@@ -52,6 +52,38 @@ def query(c,p,user):
  order={'issued':'issued DESC NULLS LAST','changed':'o.changed DESC NULLS LAST','next':'o.next_action ASC NULLS LAST','name':'o.title COLLATE NOCASE'}.get((vals('sort') or ['issued'])[0],'issued DESC NULLS LAST')
  select="SELECT o.*,u.name AS owner_name,(SELECT max(issued) FROM documents WHERE object_id=o.id) AS issued,coalesce(o.manual_lat,o.lat) AS map_lat,coalesce(o.manual_lon,o.lon) AS map_lon"
  return base,args,select,order+',o.id'
+
+MAP_COLS,MAP_ROWS=24,16
+LAT="coalesce(o.manual_lat,o.lat)"
+LON="coalesce(o.manual_lon,o.lon)"
+def map_results(c,p,user):
+ try:s,w,n,e=map(float,(p.get('viewport') or [''])[0].split(','))
+ except ValueError:raise ValueError('Невірні межі карти')
+ if not all(map(math.isfinite,(s,w,n,e))) or not (-90<=s<n<=90 and -180<=w<e<=180) or n-s<1e-7 or e-w<1e-7:
+  raise ValueError('Невірні межі карти')
+ base,a,_,_=query(c,p,user)
+ # Inclusive outer boundaries; max-edge points belong to the last cell.
+ cte=f"""WITH visible AS (
+   SELECT o.id,o.title,o.status,{LAT} AS lat,{LON} AS lon,
+    min({MAP_COLS-1},max(0,cast(({LON}-?)*{MAP_COLS}/? AS integer))) AS gx,
+    min({MAP_ROWS-1},max(0,cast(({LAT}-?)*{MAP_ROWS}/? AS integer))) AS gy
+   {base} AND {LAT} BETWEEN ? AND ? AND {LON} BETWEEN ? AND ?
+ ) """
+ args=(w,e-w,s,n-s,*a,s,n,w,e)
+ if p.get('cell'):
+  try:x,y=map(int,p['cell'][0].split(','))
+  except ValueError:raise ValueError('Невірна група карти')
+  if not (0<=x<MAP_COLS and 0<=y<MAP_ROWS):raise ValueError('Невірна група карти')
+  cursor=max(0,int((p.get('after') or ['0'])[0]))
+  if cursor>2**63-1:raise ValueError('Невірна сторінка групи')
+  rows=[dict(r) for r in c.execute(cte+'SELECT id,title,status FROM visible WHERE gx=? AND gy=? AND id>? ORDER BY id LIMIT 51',(*args,x,y,cursor))]
+  return {'items':rows[:50],'next':rows[49]['id'] if len(rows)>50 else None}
+ groups=[dict(r) for r in c.execute(cte+'''SELECT gx,gy,count(*) AS size,avg(lat) AS lat,avg(lon) AS lon,
+    CASE WHEN count(*)=1 THEN max(id) END AS id,
+    CASE WHEN count(*)=1 THEN max(title) END AS title,
+    CASE WHEN count(*)=1 THEN max(status) END AS status
+    FROM visible GROUP BY gx,gy ORDER BY gy,gx''',args)]
+ return {'groups':groups,'mapped':sum(g['size'] for g in groups)}
 
 def obj_detail(c,oid):
  o=c.execute('SELECT o.*,u.name owner_name FROM objects o LEFT JOIN users u ON u.id=o.owner WHERE o.id=?',(oid,)).fetchone()
@@ -126,7 +158,7 @@ def update(c,oid,u,b):
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
  def send(self,status,data,kind='application/json; charset=utf-8',headers=None):
-  raw=json.dumps(data,ensure_ascii=False).encode() if kind.startswith('application/json') else data if isinstance(data,bytes) else data.encode();self.send_response(status);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+  raw=data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode() if kind.startswith('application/json') else data.encode();self.send_response(status);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
   for k,v in (headers or {}).items():self.send_header(k,v)
   self.end_headers();self.wfile.write(raw)
  def body(self):
@@ -169,13 +201,17 @@ class Handler(BaseHTTPRequestHandler):
     ident=qs.get('id',[None])[0]
     r=c.execute('SELECT * FROM registry_runs WHERE id=?',(ident,)).fetchone() if ident else c.execute('SELECT * FROM registry_runs ORDER BY id DESC LIMIT 1').fetchone()
     return self.send(200,dict(r)|{'stats':json.loads(r['stats'] or '{}')} if r else {})
+   if path=='/api/map' and not post:return self.send(200,map_results(c,qs,u))
    if path in ('/api/objects','/api/export') and not post:
     base,a,sel,order=query(c,qs,u)
     if path.endswith('export'):
      f=io.StringIO();w=csv.writer(f);w.writerow(['ID','Назва','Адреса','Регіон','Опрацювання','Стадія','Дата дозволу','Наступна дія']);
      for r in c.execute(sel+base+' ORDER BY '+order,a):w.writerow([(' '+str(r[k]) if str(r[k] or '').startswith(('=','+','-','@')) else r[k]) for k in ('id','title','address','region','status','stage','issued','next_action')])
      return self.send(200,'\ufeff'+f.getvalue(),'text/csv; charset=utf-8',{'Content-Disposition':'attachment; filename=strider.csv'})
-    total=c.execute('SELECT count(*)'+base,a).fetchone()[0];missing=c.execute('SELECT count(*)'+base+' AND coalesce(o.manual_lat,o.lat) IS NULL',a).fetchone()[0];page=max(1,int(qs.get('page',['1'])[0]));items=[dict(r) for r in c.execute(sel+base+' ORDER BY '+order+' LIMIT 30 OFFSET ?',(*a,(page-1)*30))];points=[dict(r) for r in c.execute('SELECT o.id,o.title,o.status,coalesce(o.manual_lat,o.lat) lat,coalesce(o.manual_lon,o.lon) lon'+base+' AND coalesce(o.manual_lat,o.lat) IS NOT NULL LIMIT 2000',a)];return self.send(200,{'items':items,'total':total,'missing':missing,'points':points,'page':page,'map_limited':total-missing>2000})
+    total=c.execute('SELECT count(*)'+base,a).fetchone()[0];missing=c.execute('SELECT count(*)'+base+' AND ('+LAT+' IS NULL OR '+LON+' IS NULL)',a).fetchone()[0]
+    page=max(1,int(qs.get('page',['1'])[0]))
+    items=[dict(r) for r in c.execute(sel+base+' ORDER BY '+order+' LIMIT 30 OFFSET ?',(*a,(page-1)*30))]
+    return self.send(200,{'items':items,'total':total,'missing':missing,'page':page})
    if path=='/api/options':
     out={k:[r[0] for r in c.execute(f'SELECT DISTINCT {k} FROM objects WHERE {k} IS NOT NULL ORDER BY {k}')] for k in ('region','locality','category','work_type','consequence','source')};out['category']=sorted(set(out['category']+[r[0] for r in c.execute("SELECT value FROM dictionaries WHERE kind='category'")]));out['type']=[r[0] for r in c.execute('SELECT DISTINCT type FROM documents WHERE type IS NOT NULL ORDER BY type')];out['state']=[r[0] for r in c.execute('SELECT DISTINCT state FROM documents WHERE state IS NOT NULL ORDER BY state')];out['users']=[dict(r) for r in c.execute('SELECT id,name FROM users')];out['region']=sorted(set(out['region'])|set(REGIONS));out['registryRegions']=REGIONS;out['stage']=STAGES;out['status']=STATES;return self.send(200,out)
    if path.startswith('/api/permit-card/'):
@@ -275,3 +311,4 @@ def main():
 if __name__=='__main__':
  import core
  main()
+

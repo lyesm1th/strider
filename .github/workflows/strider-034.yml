@@ -1,12 +1,12 @@
-name: Verify Strider 0.3.5 and build Windows installer
+name: Verify Strider 0.3.6 and build Windows installer
 on:
   push:
-    branches: [fix/edessb-windows-034]
+    branches: [fix/viewport-map-036]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  registry:
+  tests:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
@@ -15,7 +15,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m unittest discover -q
-      - run: python build/smoke_registry.py
+      - run: python http_test.py
+      - run: node --check static/ui.js
   windows:
     timeout-minutes: 20
     runs-on: windows-2022
@@ -35,8 +36,9 @@ jobs:
       - run: python build/smoke_windows.py wbuild/output/Strider-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: Strider-0.3.5-Windows-x64
+          name: Strider-0.3.6-Windows-x64
           path: |
             wbuild/output/Strider-Setup.exe
             wbuild/output/Strider-Setup.sha256
           if-no-files-found: error
+

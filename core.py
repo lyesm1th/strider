@@ -42,7 +42,7 @@ def init(c):
  CREATE TABLE IF NOT EXISTS object_aliases(source TEXT,official_id TEXT,object_id INTEGER REFERENCES objects(id),PRIMARY KEY(source,official_id));
  CREATE TABLE IF NOT EXISTS merges(id INTEGER PRIMARY KEY,source_id INTEGER REFERENCES objects(id),target_id INTEGER REFERENCES objects(id),actor INTEGER REFERENCES users(id),at TEXT,snapshot TEXT,undone TEXT);
  CREATE TABLE IF NOT EXISTS dictionaries(kind TEXT,value TEXT,PRIMARY KEY(kind,value));
- CREATE INDEX IF NOT EXISTS idx_objects_address ON objects(address);CREATE INDEX IF NOT EXISTS idx_docs_object ON documents(object_id);CREATE INDEX IF NOT EXISTS idx_objects_queue ON objects(status,owner,next_action);''');
+ CREATE INDEX IF NOT EXISTS idx_objects_effective_coords ON objects(coalesce(manual_lat,lat),coalesce(manual_lon,lon));CREATE INDEX IF NOT EXISTS idx_objects_address ON objects(address);CREATE INDEX IF NOT EXISTS idx_docs_object ON documents(object_id);CREATE INDEX IF NOT EXISTS idx_objects_queue ON objects(status,owner,next_action);''');
  cols={r[1] for r in c.execute('PRAGMA table_info(objects)')}
  for k,t in [('manual_category','TEXT'),('manual_category_reason','TEXT'),('merged_into','INTEGER REFERENCES objects(id)')]:
   if k not in cols:c.execute(f'ALTER TABLE objects ADD COLUMN {k} {t}')
@@ -149,3 +149,4 @@ def ingest(c,source,rows,checksum='',period='',fail=False):
 
 def backup(c,dest):
  dest=Path(dest);dest.parent.mkdir(parents=True,exist_ok=True);b=sqlite3.connect(dest);c.backup(b);b.close()
+
