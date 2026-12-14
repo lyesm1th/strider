@@ -5,9 +5,9 @@ from cloud_backup import snapshot, atomic_json, verify, database_path
 
 DEFAULT_REPO='https://github.com/lyesm1th/strider.git'
 DEFAULT_ROOT=Path(os.environ.get('LOCALAPPDATA',str(Path.home()/'.local/share')))/'Strider'
-FILES={'edessb_details.py','edessb.py','app.py','core.py','demo.py','merge_ops.py','worker.py','inspect_source.py','cloud_backup.py','launcher_engine.py','launcher_ui.py','test_strider.py','test_launcher.py','http_test.py','README.md','ACCEPTANCE.md','SOURCE_AUDIT.md','LAUNCHER.md','sources.example.json','cloud.example.json','version.json','.gitignore','bootstrap.py','install.py','install.cmd','publish-first.ps1','credentials.py','publish_seed.py','browser_test.py','RELEASE.md','integration_launcher_test.py','test_https.py'}
+FILES={'signed_updates.py','edessb_details.py','edessb.py','app.py','core.py','demo.py','merge_ops.py','worker.py','inspect_source.py','cloud_backup.py','launcher_engine.py','launcher_ui.py','test_strider.py','test_launcher.py','http_test.py','README.md','ACCEPTANCE.md','SOURCE_AUDIT.md','LAUNCHER.md','sources.example.json','cloud.example.json','version.json','.gitignore','bootstrap.py','install.py','install.cmd','publish-first.ps1','credentials.py','publish_seed.py','browser_test.py','RELEASE.md','integration_launcher_test.py','test_https.py'}
 DIRS={'static','assets','examples'}
-RUNTIME_FILES={'edessb_details.py','edessb.py','app.py','core.py','demo.py','merge_ops.py','worker.py','inspect_source.py','cloud_backup.py','launcher_engine.py','launcher_ui.py','sources.example.json','cloud.example.json','version.json','bootstrap.py','credentials.py'}
+RUNTIME_FILES={'signed_updates.py','edessb_details.py','edessb.py','app.py','core.py','demo.py','merge_ops.py','worker.py','inspect_source.py','cloud_backup.py','launcher_engine.py','launcher_ui.py','sources.example.json','cloud.example.json','version.json','bootstrap.py','credentials.py'}
 
 
 def runtime_allowed(name):
@@ -337,3 +337,4 @@ class Runtime:
             raise
         finally: staging.unlink(missing_ok=True)
         return before
+

@@ -19,7 +19,7 @@ def main():
     # Full CPython distribution, including Tcl/Tk, SSL, SQLite, VC runtime and licenses.
     shutil.copytree(base,runtime,ignore=shutil.ignore_patterns('__pycache__','*.pyc','*.pyo','site-packages','Scripts','include','libs','Doc','Tools','.git'))
     site=runtime/'Lib'/'site-packages';site.mkdir(parents=True,exist_ok=True)
-    run([sys.executable,'-m','pip','install','--disable-pip-version-check','--only-binary=:all:','--target',site,'boto3>=1.34,<2'])
+    run([sys.executable,'-m','pip','install','--disable-pip-version-check','--only-binary=:all:','--target',site,'boto3>=1.34,<2','cryptography>=46,<51'])
     for path in ['python.exe','pythonw.exe','Lib','DLLs','tcl','LICENSE.txt']:
         if not (runtime/path).exists():raise RuntimeError('Incomplete embedded runtime: '+path)
     env=os.environ.copy();env['PATH']=str(runtime)+';'+str(Path(os.environ['SystemRoot'])/'System32')+';'+os.environ['SystemRoot'];env['PYTHONHOME']=str(runtime);env['PYTHONNOUSERSITE']='1';env.pop('PYTHONPATH',None)
@@ -30,6 +30,10 @@ def main():
             rel=f.relative_to(SOURCE).as_posix()
             if runtime_allowed(rel) or rel=='install.py':
                 dest=seed/rel;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(f,dest)
+    # Only the public verification key is compiled into the installer.
+    if pin:=os.environ.get('STRIDER_UPDATE_VERIFY_KEY'):
+        from signed_updates import public_bytes,KEY_PATH
+        (seed/KEY_PATH).write_text(public_bytes(pin).hex()+'\n',encoding='ascii')
     run([runtime/'python.exe','-s','-B','-c','from launcher_engine import validate_release; validate_release(".")'],cwd=seed,env=env|{'STRIDER_BUNDLED':'1'})
     for name in ['Strider.c','Strider.rc']:shutil.copyfile(SOURCE/'build'/name,native/name)
     shutil.copyfile(SOURCE/'assets'/'strider.ico',native/'strider.ico')
@@ -50,3 +54,4 @@ def main():
     print('INSTALLER_BUILT',setup,setup.stat().st_size,digest,flush=True)
 
 if __name__=='__main__':main()
+

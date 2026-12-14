@@ -59,7 +59,6 @@ class Window:
         self.root = root
         self.home = Path(home)
         self.runtime = Runtime(home)
-        self.remote = HTTPSGitHubSource(home, self.runtime.settings['repo'], self.runtime.settings.get('branch', 'main'))
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.events = queue.Queue()
         self.busy = False
@@ -139,7 +138,7 @@ class Window:
         c.create_text(963,547,text='HTTPS · без Git for Windows',font=('Segoe UI',9),fill='#b7aab9',anchor='e')
         c.create_image(34,571,anchor='nw',image=self.images['glass-toolbar-normal'])
         self.demo_btn=GlassButton(self,44,581,142,42,'small','Демо-режим',self.switch_demo)
-        self.github_btn=GlassButton(self,193,581,142,42,'small','GitHub',self.connect_github)
+        self.github_btn=GlassButton(self,193,581,142,42,'small','Канал оновлень',self.update_channel_info)
         self.settings_btn=GlassButton(self,342,581,224,44,'footer','Налаштування',self.settings_menu)
         self.logs_btn=GlassButton(self,573,581,142,42,'small','Журнал',lambda:self.folder(self.home/'logs'))
         self.data_btn=GlassButton(self,722,581,224,44,'footer','Папка даних',lambda:self.folder(self.home/'data'))
@@ -232,7 +231,7 @@ class Window:
             btn.configure(state='disabled')
         if kind in ('start','startup-check','apply','demo','restore-adopt'):self.open_btn.configure(state='disabled')
         if kind != 'periodic':
-            self.status.set({'start': 'Запуск сервера…', 'check': 'Перевірка GitHub…', 'apply': 'Тести, резервна копія та встановлення…', 'backup': 'Резервування…', 'demo': 'Перемикання середовища…', 'admin': 'Створення адміністратора…', 'cloud-setup': 'Перевірка доступу до R2…', 'restore-list': 'Отримання історії хмарних копій…', 'restore-download': 'Завантаження та перевірка копії…', 'restore-adopt': 'Резервування поточної та відновлення нової бази…'}.get(kind, 'Виконується…'))
+            self.status.set({'start': 'Запуск сервера…', 'check': 'Перевірка оновлень…', 'apply': 'Тести, резервна копія та встановлення…', 'backup': 'Резервування…', 'demo': 'Перемикання середовища…', 'admin': 'Створення адміністратора…', 'cloud-setup': 'Перевірка доступу до R2…', 'restore-list': 'Отримання історії хмарних копій…', 'restore-download': 'Завантаження та перевірка копії…', 'restore-adopt': 'Резервування поточної та відновлення нової бази…'}.get(kind, 'Виконується…'))
         future = self.pool.submit(fn)
         def done(f):
             try:
@@ -268,7 +267,7 @@ class Window:
                     commit, giterr, backup = val
                     self.pending = commit if commit and commit != self.runtime.current else None
                     if giterr:
-                        self.status.set('GitHub: ' + giterr[:240])
+                        self.status.set('Оновлення: ' + giterr[:240])
                         self.info.set('Локальна версія залишається доступною.')
                     else:
                         self.status.set('Оновлення завантажене та перевірене: ' + self.pending[:12] if self.pending else 'Встановлено актуальну версію')
@@ -322,16 +321,24 @@ class Window:
     def probe(self, backup=True):
         commit, err, state = None, None, None
         try:
-            from credentials import load_github
-            self.remote.token = load_github(self.home)
-            remote = self.remote.fetch()
+            from signed_updates import KEY_PATH,R2ReleaseSource
+            active=self.runtime.folder()
+            if (active/KEY_PATH).is_file():
+                source=R2ReleaseSource(self.home,active)
+                remote=source.fetch() or self.runtime.current
+            else:
+                from credentials import load_github
+                token=load_github(self.home)
+                if not token:raise RuntimeError('Приватний канал ще не опубліковано. Поточна версія працює.')
+                source=HTTPSGitHubSource(self.home,self.runtime.settings['repo'],self.runtime.settings.get('branch','main'),token)
+                remote=source.fetch()
             if remote != self.runtime.current:
                 if remote == self.rejected_commit:
                     raise RuntimeError(self.rejected_reason)
                 try:
-                    folder=self.remote.stage(remote)  # stage and test while old server is still running
+                    folder=source.stage(remote)  # stage and test while old server is still running
                     def ver(p):return tuple(int(n) for n in read_json(p/'version.json')['version'].split('.'))
-                    if ver(folder)<ver(self.runtime.folder()):raise RuntimeError('На GitHub опубліковано старішу версію. Локальна версія не буде знижена.')
+                    if ver(folder)<ver(self.runtime.folder()):raise RuntimeError('Канал пропонує старішу версію. Локальна версія не буде знижена.')
                 except Exception as e:
                     self.rejected_commit, self.rejected_reason = remote, str(e)
                     raise
@@ -366,16 +373,8 @@ class Window:
         if messagebox.askyesno('Strider', 'Збережіть введені дані в браузері. Сервер буде коротко перезапущено. Встановити ' + commit[:12] + '?'):
             self.submit('apply', lambda: self.runtime.apply(commit, self.demo))
 
-    def connect_github(self):
-        if self.busy: return
-        if os.name != 'nt':
-            messagebox.showinfo('Strider','Захищене зберігання токена доступне у Windows.');return
-        token=simpledialog.askstring('Доступ до GitHub','Введіть fine-grained token для strider (Contents: Read-only).',show='*',parent=self.root)
-        if not token: return
-        from credentials import save_github
-        try: save_github(self.home,token.strip())
-        except Exception: messagebox.showerror('Strider','Не вдалося захищено зберегти токен');return
-        self.check()
+    def update_channel_info(self):
+        messagebox.showinfo('Strider','Для перевірки оновлень GitHub-токен вводити не потрібно. Якщо приватний канал недоступний, встановлена версія працює як раніше.')
 
     def switch_demo(self):
         if self.busy:
@@ -537,3 +536,4 @@ if __name__ == '__main__':
     p.add_argument('--minimized', action='store_true')
     a = p.parse_args()
     main(a.root, minimized=a.minimized)
+
