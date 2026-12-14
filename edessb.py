@@ -1,0 +1,213 @@
+"""Adapter for the official public EDESSB JSON dump, not the paid API."""
+import datetime as dt
+import hashlib
+import io
+import json
+import re
+import zipfile
+from pathlib import Path
+
+REGIONS = tuple(s.strip() for s in """Вінницька|Волинська|Дніпропетровська|Донецька|Житомирська|Закарпатська|Запорізька|Івано-Франківська|Київська|Кіровоградська|Луганська|Львівська|Миколаївська|Одеська|Полтавська|Рівненська|Сумська|Тернопільська|Харківська|Херсонська|Хмельницька|Черкаська|Чернівецька|Чернігівська|м. Київ|АР Крим|м. Севастополь""".split('|'))
+CATALOG = 'https://data.gov.ua/dataset/5255ea7e-6f94-41e4-86eb-ad578aea853c/resource/f33311fa-dc3f-4398-a3f1-88e7d20c8e2b'
+MAP = 'https://e-construction.gov.ua/map/main'
+MAX_ZIP = 250 * 1024**2
+MAX_JSON = 2 * 1024**3
+PERMIT = re.compile(r'[А-ЯІЇЄҐ]{2}[0-9]{12}')
+SPACE = ' \r\n\t'
+
+def text(v):
+    return re.sub(r'\s+', ' ', str(v)).strip() if isinstance(v, (str,int)) else ''
+
+def normalize_region(v):
+    s=text(v)
+    k=s.lower().replace(' ', '')
+    if k in ('м.київ','м.київ,','київ','містокиїв'): return 'м. Київ'
+    if k in ('м.севастополь','севастополь','містосевастополь'): return 'м. Севастополь'
+    if k in ('аркрим','автономнареспублікакрим','крим'): return 'АР Крим'
+    s=re.sub(r'\s+(обл\.?|область)$','',s,flags=re.I)
+    return next((r for r in REGIONS if r.casefold()==s.casefold()),s)
+
+def zip_rows(path):
+    """Yield complete array items without allocating the expanded ZIP in memory."""
+    with zipfile.ZipFile(path) as z:
+        entries=[m for m in z.infolist() if not m.is_dir()]
+        if len(entries)!=1 or not re.fullmatch(r'public_data_[0-9_-]+\.json',entries[0].filename):
+            raise ValueError('Невідомий формат архіву ЄДЕССБ')
+        if not 0 < entries[0].file_size <= MAX_JSON:
+            raise ValueError('Розмір розпакованих даних перевищує ліміт')
+        with io.TextIOWrapper(z.open(entries[0]),encoding='utf-8-sig') as f:
+            decoder=json.JSONDecoder()
+            buf=''; pos=0; eof=False
+            def refill():
+                nonlocal buf,pos,eof
+                chunk=f.read(128*1024)
+                eof=not chunk;buf=buf[pos:]+chunk;pos=0
+            def peek():
+                nonlocal pos
+                while True:
+                    while pos<len(buf) and buf[pos] in SPACE: pos+=1
+                    if pos<len(buf): return buf[pos]
+                    if eof: return ''
+                    refill()
+            if peek()!='[': raise ValueError('Очікується масив документів ЄДЕССБ')
+            pos+=1
+            if peek()!=']':
+                while True:
+                    if peek()!='{': raise ValueError('Очікується запис документа ЄДЕССБ')
+                    while True:
+                        try:
+                            row,end=decoder.raw_decode(buf,pos)
+                            break
+                        except json.JSONDecodeError:
+                            if eof or len(buf)-pos>8*1024**2: raise ValueError('Пошкоджений або завеликий запис ЄДЕССБ')
+                            refill()
+                    pos=end
+                    yield row
+                    if peek()==']': break
+                    if peek()!=',':raise ValueError('Пошкоджений масив ЄДЕССБ')
+                    pos+=1
+            pos+=1
+            if peek():raise ValueError('Зайві дані після масиву ЄДЕССБ')
+
+def recs(v):
+    if isinstance(v,dict): return (v,)
+    if isinstance(v,list): return (p for p in v if isinstance(p,dict))
+    return ()
+
+def date(v):
+    try:return dt.date.fromisoformat(text(v)[:10]).isoformat()
+    except ValueError:return ''
+
+def code(v):
+    s=text(v)
+    return s if re.fullmatch(r'[0-9]{8}',s) else ''
+
+def category(title, dk):
+    title=title.lower()
+    if dk.startswith('1252') or re.search(r'склад(ськ|\b|у\b|ів\b)|логістич|ангар',title):return 'Склад/логістика'
+    if dk.startswith('1251') or re.search(r'виробнич|виробництв|промислов|завод|фабрик',title):return 'Промисловість'
+    if dk.startswith('11'):return 'Житло'
+    if dk.startswith(('121','122','123')):return 'Комерція'
+    if dk.startswith('2'):return 'Інфраструктура'
+    return ''
+
+def convert(row, regions=(), since='', known=None):
+    number=text(row.get('application_id')).upper()
+    if not PERMIT.fullmatch(number):return None
+    changed=date(row.get('reg_time_last')) or date(row.get('reg_time_first')) or date(row.get('reg_date'))
+    if since and (not changed or changed<since):return None
+    o=next(iter(recs(row.get('uservices_object'))),{})
+    locs=list(recs(row.get('uservices_object_loc')))
+    loc=next((l for l in locs if normalize_region(l.get('obj_addr_region')) in regions),{}) if regions else next(iter(locs),{})
+    if regions and not loc:return None
+    title=text(o.get('object_name'))
+    if not title:return None
+    region=normalize_region(loc.get('obj_addr_region'))
+    locality=text(loc.get('obj_addr_city'))
+    address_parts=[region,locality,text(loc.get('obj_street_name')),text(loc.get('obj_house_number')) or text(loc.get('build_num')),text(loc.get('obj_build_number'))]
+    address=', '.join(dict.fromkeys(v for v in address_parts if v))
+    # Explicit parent only; service_id is reused across unrelated permits.
+    key='permit:'+number
+    parent=text(row.get('application_id_parent_old')).upper()
+    if known:
+        key=known(number) or (known(parent) if PERMIT.fullmatch(parent) else None) or key
+    participants=[]
+    def org(rec,n,k,role):
+        name=text(rec.get(n)); edrpou=code(rec.get(k))
+        if name and edrpou:
+            participants.append({'name':name,'code':edrpou,'role':role,'entity_type':'company'})
+    for p in recs(row.get('uservices_applicant')):
+        org(p,'ap_organiz_name','ap_edrpou','Замовник')
+    for p in recs(row.get('uservices_contractor_doc')):
+        org(p,'org_name','org_edrpo','Генпідрядник за документом')
+    for p in recs(row.get('uservices_projdoc')):
+        org(p,'org_name','org_edrpo','Проєктна організація')
+    for p in recs(row.get('uservices_projinv')):
+        org(p,'org_name','org_edrpo','Технічна інвентаризація')
+    dk=text(o.get('code_dkbs'))
+    r={'object_id':key,'document_id':number,'number':number,'title':title,'region':region,'locality':locality,'address':address,'category':category(title,dk),
+       'type':('ЄДЕССБ · тип '+text(o['build_doc_type'])) if o.get('build_doc_type') is not None else '',
+       'state':('ЄДЕССБ · код '+text(row['reg_status_universal'])) if row.get('reg_status_universal') is not None else '',
+       'consequence':{1:'СС1',2:'СС2',3:'СС3'}.get(o.get('obj_edesb_class'),''),
+       'issued':date(row.get('reg_date')),'modified':changed,'url':CATALOG,'participants':participants}
+    point=re.fullmatch(r'POINT\s*\(\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s*\)',text(o.get('geometry')),flags=re.I)
+    if point:
+        lon,lat=map(float,point.groups())
+        if 22<=lon<=41 and 44<=lat<=53:r.update(lat=lat,lon=lon)
+    return r
+
+def process(c,path,regions=(),since='',progress=None):
+    from core import ingest
+    select=c.execute("SELECT d.official_id,o.official_id FROM documents d JOIN objects o ON o.id=d.object_id WHERE d.source='edessb'")
+    keys=dict(select)
+    total={'scanned':0,'matched':0,'objects':0,'documents':0,'versions':0,'unchanged':0,'conflicts':0,'rejected':0}
+    batch=[]
+    def flush():
+        if not batch:return
+        res=ingest(c,'edessb',batch,period='Офіційний архів ЄДЕССБ')
+        for k in ('objects','documents','versions','unchanged','conflicts','rejected'):total[k]+=res[k]
+        batch.clear()
+        if progress:progress(total)
+    for row in zip_rows(path):
+        total['scanned']+=1
+        r=convert(row,regions,since,keys.get)
+        if r:
+            total['matched']+=1
+            keys[r['document_id']]=r['object_id']
+            batch.append(r)
+            if len(batch)>=500:flush()
+        elif progress and total['scanned']%10000==0:progress(total)
+    flush()
+    if not total['scanned']:raise ValueError('Порожній архів; не вважаємо успіхом')
+    return total
+
+def archive(cache):
+    from html.parser import HTMLParser
+    from urllib.request import Request, build_opener, HTTPRedirectHandler
+    from urllib.parse import urlsplit, urljoin
+    import os,time
+    def permitted(url):
+        u=urlsplit(url)
+        if u.scheme!='https' or u.netloc!='data.gov.ua':raise ValueError('Джерело має бути data.gov.ua через HTTPS')
+        return url
+    class Redirect(HTTPRedirectHandler):
+        def redirect_request(self,req,fp,code,msg,headers,newurl):
+            return super().redirect_request(req,fp,code,msg,headers,permitted(newurl))
+    opener=build_opener(Redirect)
+    def get(url):return opener.open(Request(permitted(url),headers={'User-Agent':'Strider/0.3.4 (open government data importer)'}),timeout=60)
+    class Links(HTMLParser):
+        current=None
+        def handle_starttag(self,tag,attrs):
+            a=dict(attrs)
+            if tag=='a' and 'resource-url-analytics' in a.get('class','').split() and not self.current:
+                url=urljoin(CATALOG,a.get('href',''))
+                p=urlsplit(url).path
+                if '/resource/f33311fa-dc3f-4398-a3f1-88e7d20c8e2b/download/' in p and re.fullmatch(r'public_data_[0-9_-]+\.zip',p.rsplit('/',1)[-1]):
+                    self.current=permitted(url)
+    cache=Path(cache);cache.mkdir(parents=True,exist_ok=True)
+    with get(CATALOG) as page:
+        data=page.read(4*1024**2+1)
+    if len(data)>4*1024**2:raise ValueError('Сторінка ресурсу завелика')
+    links=Links();links.feed(data.decode('utf-8'))
+    if not links.current:raise ValueError('Не знайдено поточний файл ресурсу ЄДЕССБ')
+    dest=cache/'edessb-current.zip';meta=cache/'edessb-current.json'
+    try:m=json.loads(meta.read_text(encoding='utf-8'))
+    except (ValueError,OSError):m={}
+    if dest.is_file() and m.get('url')==links.current and m.get('size')==dest.stat().st_size and time.time()-dest.stat().st_mtime<86400:
+        return dest,m['sha']
+    tmp=cache/'edessb-download.tmp'
+    try:
+        h=hashlib.sha256();n=0
+        with get(links.current) as r,tmp.open('wb') as out:
+            expected=r.headers.get('Content-Length')
+            while chunk:=r.read(1024**2):
+                n+=len(chunk)
+                if n>MAX_ZIP:raise ValueError('Архів ЄДЕССБ перевищує ліміт завантаження')
+                h.update(chunk);out.write(chunk)
+            if expected and n!=int(expected):raise ValueError('Архів завантажено не повністю')
+        with zipfile.ZipFile(tmp) as z:
+            if not z.infolist():raise ValueError('Порожній ZIP')
+        os.replace(tmp,dest)
+        meta.write_text(json.dumps({'url':links.current,'size':n,'sha':h.hexdigest()}),encoding='utf-8')
+        return dest,h.hexdigest()
+    finally:tmp.unlink(missing_ok=True)

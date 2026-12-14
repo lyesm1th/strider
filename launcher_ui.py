@@ -110,7 +110,7 @@ class Window:
         c.create_line(35,140,965,140,fill='#51404d')
         self.version=tk.StringVar();self.status=tk.StringVar(value='Підготовка…');self.cloud=tk.StringVar(value='Резервування: перевірка…');self.info=tk.StringVar(value='')
         self.db_status=tk.StringVar(value='Підготовка локального сервера…')
-        self.open_btn=GlassButton(self,36,168,478,114,'hero','Запустити Strider',lambda:webbrowser.open(self.runtime.url),icon='▶',primary=True,state='disabled')
+        self.open_btn=GlassButton(self,36,168,478,114,'hero','Запустити Strider',self.open_workspace,icon='▶',primary=True,state='disabled')
         self.check_btn=GlassButton(self,36,299,478,55,'action','Перевірити оновлення',self.check,icon='↻')
         self.cloud_btn=GlassButton(self,36,365,478,55,'action','Налаштувати резервне копіювання',self.configure_cloud,icon='☁')
         self.update_btn=GlassButton(self,36,431,478,55,'action','Встановити оновлення',self.apply,icon='↓',state='disabled')
@@ -152,6 +152,18 @@ class Window:
         root.after(6*60*60*1000, self.backup_tick)
         if minimized:
             root.after(300, root.iconify)
+
+    def open_workspace(self):
+        if os.name != 'nt':
+            return webbrowser.open(self.runtime.url)
+        roots=[os.environ.get(k) for k in ('ProgramFiles(x86)','ProgramFiles','LOCALAPPDATA')]
+        for root in filter(None,roots):
+            edge=Path(root)/'Microsoft'/'Edge'/'Application'/'msedge.exe'
+            if edge.is_file():
+                return subprocess.Popen([str(edge),'--app='+self.runtime.url,
+                                         '--user-data-dir='+str(self.runtime.root/'launcher'/'browser-profile'),
+                                         '--no-first-run'],creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        messagebox.showerror('Strider','Для окремого вікна Strider потрібен Microsoft Edge.')
 
     def section_label(self,text,x,y):
         self.canvas.create_text(x,y,text=text,anchor='nw',fill='#bbaebd',font=('Segoe UI',9,'bold'))

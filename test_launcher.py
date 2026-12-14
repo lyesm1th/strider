@@ -1,5 +1,4 @@
 """Launcher and R2 unit tests on temporary data; no real external credentials or services."""
-from contextlib import closing
 import datetime as dt
 import io
 import json
@@ -70,7 +69,7 @@ class LauncherTests(unittest.TestCase):
     def test_snapshot_sanitizes_tokens_without_touching_live(self):
         path=snapshot(self.db,self.root/'backups')
         verify(path)
-        with closing(sqlite3.connect(path)) as c:
+        with sqlite3.connect(path) as c:
             self.assertEqual(c.execute('SELECT count(*) FROM sessions').fetchone()[0],0)
             self.assertEqual(c.execute('SELECT count(*) FROM import_previews').fetchone()[0],0)
             self.assertEqual(c.execute('SELECT text FROM notes').fetchone()[0],'Keep me')

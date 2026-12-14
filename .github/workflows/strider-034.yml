@@ -1,0 +1,42 @@
+name: Verify Strider 0.3.4 and build Windows installer
+on:
+  push:
+    branches: [fix/edessb-windows-034]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  registry:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -q
+      - run: python build/smoke_registry.py
+  windows:
+    timeout-minutes: 20
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - run: python build/build_windows.py --work wbuild
+      - run: python build/smoke_windows.py wbuild/output/Strider-Setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Strider-0.3.4-Windows-x64
+          path: |
+            wbuild/output/Strider-Setup.exe
+            wbuild/output/Strider-Setup.sha256
+          if-no-files-found: error

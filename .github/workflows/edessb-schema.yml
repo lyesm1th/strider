@@ -39,3 +39,4 @@ jobs:
                               head=raw.read(1024*1024).decode('utf-8-sig',errors='replace')
                               print('JSON KEYS', sorted(set(re.findall(r'"([^"\\]{1,150})"\s*:',head)))[:300])
           PY
+

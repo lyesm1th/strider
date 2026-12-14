@@ -1,5 +1,1 @@
-{
-  "version": "0.3.3",
-  "channel": "testing",
-  "description": "Structured Windows installer, bundled runtime and R2 dependencies"
-}
+{"version":"0.3.4","channel":"testing","description":"Official EDESSB archive and regional discovery"}

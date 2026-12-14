@@ -66,11 +66,47 @@ def run_source(c,name,config):
   except Exception as e:
    c.rollback();c.execute('INSERT INTO imports(source,started,finished,status,stats) VALUES(?,?,?,?,?)',(name,now(),now(),'failed',json.dumps({'error':type(e).__name__,'reason':str(e)[:300]},ensure_ascii=False)));c.commit()
 
+def registry_tick(c,auto):
+ from edessb import archive,process
+ with lock('registry:edessb'):
+  # Only one worker owns this lock, including across launcher restarts.
+  c.execute("UPDATE registry_runs SET state='queued',updated=? WHERE state='running'",(now(),));c.commit()
+  job=c.execute("SELECT * FROM registry_runs WHERE state='queued' ORDER BY id LIMIT 1").fetchone()
+  if not job and auto:
+   last=c.execute("SELECT updated,state FROM registry_runs WHERE auto=1 ORDER BY id DESC LIMIT 1").fetchone()
+   delay=24 if last and last['state']=='done' else 1
+   if not last or dt.datetime.fromisoformat(last['updated'])+dt.timedelta(hours=delay)<=dt.datetime.now(dt.timezone.utc):
+    cursor=c.execute("INSERT INTO registry_runs(regions,state,requested,updated,auto) VALUES('[]','queued',?,?,1)",(now(),now()))
+    c.commit()
+    job=c.execute('SELECT * FROM registry_runs WHERE id=?',(cursor.lastrowid,)).fetchone()
+  if not job:return
+  jid=job['id'];scope=job['regions']
+  def write(state,stats=None,error=None):
+   c.execute('UPDATE registry_runs SET state=?,updated=?,stats=?,error=? WHERE id=?',(state,now(),json.dumps(stats) if stats is not None else None,error,jid));c.commit()
+  try:
+   write('running',{'phase':'Завантаження офіційного архіву'})
+   path,sha=archive(DB.parent.parent/'cache' if DB.parent.name=='database' else DB.parent/'cache')
+   old=c.execute('SELECT checksum FROM registry_snapshots WHERE scope=?',(scope,)).fetchone()
+   all_regions=c.execute("SELECT checksum FROM registry_snapshots WHERE scope='[]'").fetchone()
+   if (old and old[0]==sha) or (all_regions and all_regions[0]==sha):
+    write('done',{'cached':True});return
+   stats=process(c,path,tuple(json.loads(scope)),progress=lambda p:write('running',p))
+   c.execute('INSERT OR REPLACE INTO registry_snapshots VALUES(?,?)',(scope,sha));c.commit()
+   write('done',stats)
+  except Exception as e:
+   c.rollback()
+   from urllib.error import HTTPError,URLError
+   msg=('Джерело відповіло HTTP '+str(e.code) if isinstance(e,HTTPError) else 'Не вдалося зв’язатися з порталом відкритих даних' if isinstance(e,URLError) else str(e)[:180])
+   write('failed',error=msg)
+
 def main():
  p=argparse.ArgumentParser();p.add_argument('--config',default='sources.json');p.add_argument('--once',action='store_true');p.add_argument('--no-backup',action='store_true');p.add_argument('--backup-dir',default='backups');p.add_argument('--retention',type=int,default=30);a=p.parse_args();c=connect();init(c)
  while True:
   conf=json.loads(Path(a.config).read_text(encoding='utf-8')) if Path(a.config).exists() else {}
+  try:registry_tick(c,conf.get("edessb_registry",{}).get("enabled",True))
+  except RuntimeError:pass
   for name,cfg in conf.items():
+   if name=="edessb_registry":continue
    c.execute('INSERT INTO sources(name,url,interval_hours,enabled) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET url=excluded.url,interval_hours=excluded.interval_hours,enabled=excluded.enabled',(name,cfg['url'],max(1,int(cfg.get('interval_hours',24))),int(bool(cfg.get('enabled')))));c.commit()
    r=c.execute('SELECT * FROM sources WHERE name=?',(name,)).fetchone()
    if r['enabled'] and (not r['last_attempt'] or dt.datetime.fromisoformat(r['last_attempt'])+dt.timedelta(hours=r['interval_hours'])<=dt.datetime.now(dt.timezone.utc)):
@@ -84,6 +120,6 @@ def main():
    for f in Path(a.backup_dir).glob(DB.stem+'-*.sqlite3'):
     if time.time()-f.stat().st_mtime>max(1,a.retention)*86400:f.unlink()
   if a.once:break
-  time.sleep(60)
+  time.sleep(3)
  c.close()
 if __name__=='__main__':main()

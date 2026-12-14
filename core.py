@@ -31,6 +31,8 @@ def init(c):
  CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,object_id INTEGER,actor INTEGER,at TEXT,kind TEXT,before TEXT,after TEXT);
  CREATE TABLE IF NOT EXISTS import_previews(token TEXT PRIMARY KEY,user_id INTEGER,fingerprint TEXT,expires TEXT);
  CREATE TABLE IF NOT EXISTS sources(name TEXT PRIMARY KEY,url TEXT,interval_hours INTEGER DEFAULT 24,enabled INTEGER DEFAULT 0,last_success TEXT,last_checksum TEXT,last_attempt TEXT);
+ CREATE TABLE IF NOT EXISTS registry_runs(id INTEGER PRIMARY KEY,regions TEXT NOT NULL,state TEXT NOT NULL, requested TEXT NOT NULL,updated TEXT NOT NULL,stats TEXT,error TEXT,auto INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS registry_snapshots(scope TEXT PRIMARY KEY,checksum TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS filters(id INTEGER PRIMARY KEY,user_id INTEGER,name TEXT,query TEXT);
  CREATE TABLE IF NOT EXISTS object_fact_state(object_id INTEGER REFERENCES objects(id),field TEXT,version_id INTEGER REFERENCES versions(id),observed TEXT,value TEXT,PRIMARY KEY(object_id,field));
  CREATE TABLE IF NOT EXISTS note_versions(id INTEGER PRIMARY KEY,note_id INTEGER REFERENCES notes(id),editor INTEGER REFERENCES users(id),at TEXT,old_text TEXT,new_text TEXT);
@@ -39,7 +41,7 @@ def init(c):
  CREATE TABLE IF NOT EXISTS object_aliases(source TEXT,official_id TEXT,object_id INTEGER REFERENCES objects(id),PRIMARY KEY(source,official_id));
  CREATE TABLE IF NOT EXISTS merges(id INTEGER PRIMARY KEY,source_id INTEGER REFERENCES objects(id),target_id INTEGER REFERENCES objects(id),actor INTEGER REFERENCES users(id),at TEXT,snapshot TEXT,undone TEXT);
  CREATE TABLE IF NOT EXISTS dictionaries(kind TEXT,value TEXT,PRIMARY KEY(kind,value));
- CREATE INDEX IF NOT EXISTS idx_docs_object ON documents(object_id);CREATE INDEX IF NOT EXISTS idx_objects_queue ON objects(status,owner,next_action);''');
+ CREATE INDEX IF NOT EXISTS idx_objects_address ON objects(address);CREATE INDEX IF NOT EXISTS idx_docs_object ON documents(object_id);CREATE INDEX IF NOT EXISTS idx_objects_queue ON objects(status,owner,next_action);''');
  cols={r[1] for r in c.execute('PRAGMA table_info(objects)')}
  for k,t in [('manual_category','TEXT'),('manual_category_reason','TEXT'),('merged_into','INTEGER REFERENCES objects(id)')]:
   if k not in cols:c.execute(f'ALTER TABLE objects ADD COLUMN {k} {t}')
@@ -109,8 +111,8 @@ def ingest(c,source,rows,checksum='',period='',fail=False):
    if not obj:
     oid=c.execute('INSERT INTO objects(source,official_id,created,checked,changed) VALUES(?,?,?,?,?)',(source,x['object_id'],now(),now(),now())).lastrowid;stats['objects']+=1
    else:oid=obj['id']
-   if not obj and x.get('address'):
-    for candidate in c.execute('SELECT id FROM objects WHERE id!=? AND merged_into IS NULL AND norm(address)=norm(?) LIMIT 20',(oid,x['address'])).fetchall():
+   if not obj and x.get('address') and (source!='edessb' or x['address'].count(',')>=3):
+    for candidate in c.execute('SELECT id FROM objects WHERE id!=? AND merged_into IS NULL AND address=? LIMIT 20',(oid,x['address'])).fetchall():
      c.execute('INSERT INTO conflicts(object_id,reason,payload) VALUES(?,?,?)',(oid,'Однакова адреса; автоматичне злиття заборонене',json.dumps({'candidate_id':candidate['id'],'address':x['address']},ensure_ascii=False)));stats['conflicts']+=1
    c.execute('UPDATE objects SET checked=? WHERE id=?',(now(),oid))
    if old and c.execute('SELECT 1 FROM versions WHERE document_id=? AND hash=?',(old['id'],h)).fetchone():stats['unchanged']+=1;continue

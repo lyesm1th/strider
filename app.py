@@ -1,4 +1,5 @@
 from core import *
+from edessb import REGIONS
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import urlparse,parse_qs
 from http.cookies import SimpleCookie
@@ -154,6 +155,20 @@ class Handler(BaseHTTPRequestHandler):
    if path=='/api/logout' and post:
     token=SimpleCookie(self.headers.get('Cookie',''))['sid'].value;c.execute('DELETE FROM sessions WHERE token=?',(token,));c.commit();return self.send(200,{'ok':True},headers={'Set-Cookie':'sid=; Max-Age=0; Path=/'})
    if path=='/api/me':return self.send(200,dict(u)|{'demo':os.environ.get('STRIDER_DEMO')=='1','today':today()})
+   if path=='/api/registry':
+    if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})
+    if post:
+     b=self.body();regions=b.get('regions')
+     if not isinstance(regions,list) or len(regions)>len(REGIONS) or any(not isinstance(r,str) or r not in REGIONS for r in regions):raise ValueError('Виберіть області зі списку')
+     scope=json.dumps(sorted(set(regions)),ensure_ascii=False)
+     c.execute('BEGIN IMMEDIATE')
+     r=c.execute("SELECT id FROM registry_runs WHERE regions=? AND state IN ('queued','running') ORDER BY id DESC LIMIT 1",(scope,)).fetchone()
+     if not r:r={'id':c.execute("INSERT INTO registry_runs(regions,state,requested,updated) VALUES(?,'queued',?,?)",(scope,now(),now())).lastrowid}
+     c.commit()
+     return self.send(202,dict(r))
+    ident=qs.get('id',[None])[0]
+    r=c.execute('SELECT * FROM registry_runs WHERE id=?',(ident,)).fetchone() if ident else c.execute('SELECT * FROM registry_runs ORDER BY id DESC LIMIT 1').fetchone()
+    return self.send(200,dict(r)|{'stats':json.loads(r['stats'] or '{}')} if r else {})
    if path in ('/api/objects','/api/export') and not post:
     base,a,sel,order=query(c,qs,u)
     if path.endswith('export'):
@@ -162,7 +177,7 @@ class Handler(BaseHTTPRequestHandler):
      return self.send(200,'\ufeff'+f.getvalue(),'text/csv; charset=utf-8',{'Content-Disposition':'attachment; filename=strider.csv'})
     total=c.execute('SELECT count(*)'+base,a).fetchone()[0];missing=c.execute('SELECT count(*)'+base+' AND coalesce(o.manual_lat,o.lat) IS NULL',a).fetchone()[0];page=max(1,int(qs.get('page',['1'])[0]));items=[dict(r) for r in c.execute(sel+base+' ORDER BY '+order+' LIMIT 30 OFFSET ?',(*a,(page-1)*30))];points=[dict(r) for r in c.execute('SELECT o.id,o.title,o.status,coalesce(o.manual_lat,o.lat) lat,coalesce(o.manual_lon,o.lon) lon'+base+' AND coalesce(o.manual_lat,o.lat) IS NOT NULL LIMIT 2000',a)];return self.send(200,{'items':items,'total':total,'missing':missing,'points':points,'page':page,'map_limited':total-missing>2000})
    if path=='/api/options':
-    out={k:[r[0] for r in c.execute(f'SELECT DISTINCT {k} FROM objects WHERE {k} IS NOT NULL ORDER BY {k}')] for k in ('region','locality','category','work_type','consequence','source')};out['category']=sorted(set(out['category']+[r[0] for r in c.execute("SELECT value FROM dictionaries WHERE kind='category'")]));out['type']=[r[0] for r in c.execute('SELECT DISTINCT type FROM documents WHERE type IS NOT NULL ORDER BY type')];out['state']=[r[0] for r in c.execute('SELECT DISTINCT state FROM documents WHERE state IS NOT NULL ORDER BY state')];out['users']=[dict(r) for r in c.execute('SELECT id,name FROM users')];out['stage']=STAGES;out['status']=STATES;return self.send(200,out)
+    out={k:[r[0] for r in c.execute(f'SELECT DISTINCT {k} FROM objects WHERE {k} IS NOT NULL ORDER BY {k}')] for k in ('region','locality','category','work_type','consequence','source')};out['category']=sorted(set(out['category']+[r[0] for r in c.execute("SELECT value FROM dictionaries WHERE kind='category'")]));out['type']=[r[0] for r in c.execute('SELECT DISTINCT type FROM documents WHERE type IS NOT NULL ORDER BY type')];out['state']=[r[0] for r in c.execute('SELECT DISTINCT state FROM documents WHERE state IS NOT NULL ORDER BY state')];out['users']=[dict(r) for r in c.execute('SELECT id,name FROM users')];out['region']=sorted(set(out['region'])|set(REGIONS));out['registryRegions']=REGIONS;out['stage']=STAGES;out['status']=STATES;return self.send(200,out)
    if path.startswith('/api/object/'):
     oid=int(path.rsplit('/',1)[1]);return self.send(200,update(c,oid,u,self.body()) if post else obj_detail(c,oid))
    if path=='/api/filters':
