@@ -1,0 +1,41 @@
+name: Inspect official EDESSB schema
+on:
+  push:
+    paths:
+      - '.github/workflows/edessb-schema.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read public archive schema without publishing records
+        shell: bash
+        run: |
+          python - <<'PY'
+          import urllib.request, zipfile, tempfile, json, csv, io, collections, re
+          url = 'https://data.gov.ua/dataset/24c0ce1c-8cc5-4f4c-9847-d713043a6a8a/resource/f33311fa-dc3f-4398-a3f1-88e7d20c8e2b/download/public_data_2026-01-01_2026-11-01.zip'
+          with tempfile.TemporaryFile() as f:
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Strider schema inspection'}),timeout=90) as r:
+                  total=0
+                  while chunk:=r.read(1024*1024):
+                      total+=len(chunk)
+                      if total>250*1024**2: raise ValueError('Archive limit')
+                      f.write(chunk)
+              f.seek(0)
+              with zipfile.ZipFile(f) as z:
+                  for i in z.infolist():
+                      print('ENTRY', i.filename, i.file_size)
+                      if i.is_dir(): continue
+                      with z.open(i) as raw:
+                          if i.filename.lower().endswith('.csv'):
+                              print('HEADER',raw.readline().decode('utf-8-sig',errors='replace')[:16000])
+                          elif i.filename.lower().endswith('.json'):
+                              head=raw.read(1024*1024).decode('utf-8-sig',errors='replace')
+                              print('JSON KEYS', sorted(set(re.findall(r'"([^"\\]{1,150})"\s*:',head)))[:300])
+          PY
