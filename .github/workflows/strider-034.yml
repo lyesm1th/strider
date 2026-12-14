@@ -1,4 +1,4 @@
-name: Verify Strider 0.3.4 and build Windows installer
+name: Verify Strider 0.3.5 and build Windows installer
 on:
   push:
     branches: [fix/edessb-windows-034]
@@ -35,7 +35,7 @@ jobs:
       - run: python build/smoke_windows.py wbuild/output/Strider-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: Strider-0.3.4-Windows-x64
+          name: Strider-0.3.5-Windows-x64
           path: |
             wbuild/output/Strider-Setup.exe
             wbuild/output/Strider-Setup.sha256

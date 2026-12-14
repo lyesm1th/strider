@@ -5,9 +5,9 @@ from cloud_backup import snapshot, atomic_json, verify, database_path
 
 DEFAULT_REPO='https://github.com/lyesm1th/strider.git'
 DEFAULT_ROOT=Path(os.environ.get('LOCALAPPDATA',str(Path.home()/'.local/share')))/'Strider'
-FILES={'edessb.py','app.py','core.py','demo.py','merge_ops.py','worker.py','inspect_source.py','cloud_backup.py','launcher_engine.py','launcher_ui.py','test_strider.py','test_launcher.py','http_test.py','README.md','ACCEPTANCE.md','SOURCE_AUDIT.md','LAUNCHER.md','sources.example.json','cloud.example.json','version.json','.gitignore','bootstrap.py','install.py','install.cmd','publish-first.ps1','credentials.py','publish_seed.py','browser_test.py','RELEASE.md','integration_launcher_test.py','test_https.py'}
+FILES={'edessb_details.py','edessb.py','app.py','core.py','demo.py','merge_ops.py','worker.py','inspect_source.py','cloud_backup.py','launcher_engine.py','launcher_ui.py','test_strider.py','test_launcher.py','http_test.py','README.md','ACCEPTANCE.md','SOURCE_AUDIT.md','LAUNCHER.md','sources.example.json','cloud.example.json','version.json','.gitignore','bootstrap.py','install.py','install.cmd','publish-first.ps1','credentials.py','publish_seed.py','browser_test.py','RELEASE.md','integration_launcher_test.py','test_https.py'}
 DIRS={'static','assets','examples'}
-RUNTIME_FILES={'edessb.py','app.py','core.py','demo.py','merge_ops.py','worker.py','inspect_source.py','cloud_backup.py','launcher_engine.py','launcher_ui.py','sources.example.json','cloud.example.json','version.json','bootstrap.py','credentials.py'}
+RUNTIME_FILES={'edessb_details.py','edessb.py','app.py','core.py','demo.py','merge_ops.py','worker.py','inspect_source.py','cloud_backup.py','launcher_engine.py','launcher_ui.py','sources.example.json','cloud.example.json','version.json','bootstrap.py','credentials.py'}
 
 
 def runtime_allowed(name):
@@ -187,7 +187,7 @@ def validate_release(path):
     for name in ('app.py','core.py','worker.py','launcher_ui.py','launcher_engine.py','cloud_backup.py','credentials.py','bootstrap.py','version.json','static/index.html','assets/Europe-Kyiv.tz'):
         if not (path/name).is_file(): raise ValueError('У релізі відсутній '+name)
     version=tuple(int(n) for n in read_json(path/'version.json')['version'].split('.'))
-    if version>=(0,3,4) and not (path/'edessb.py').is_file(): raise ValueError('У релізі відсутній адаптер ЄДЕССБ')
+    if version>=(0,3,4) and not all((path/f).is_file() for f in ('edessb.py','edessb_details.py')): raise ValueError('У релізі відсутній адаптер ЄДЕССБ')
     if version>=(0,3,2):
         required=['assets/launcher-bg.png','assets/company-logo.png','assets/strider-wordmark.png','assets/strider-icon.png','assets/strider.ico','static/company-logo.webp','static/strider-wordmark.png','static/strider-icon.png','static/strider-icon.svg','static/style.css','static/ui.js']
         required += ['assets/glass-'+kind+'-'+state+'.png' for kind in ('hero','action','small','footer') for state in ('normal','hover','disabled')]

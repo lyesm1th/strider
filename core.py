@@ -31,6 +31,7 @@ def init(c):
  CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,object_id INTEGER,actor INTEGER,at TEXT,kind TEXT,before TEXT,after TEXT);
  CREATE TABLE IF NOT EXISTS import_previews(token TEXT PRIMARY KEY,user_id INTEGER,fingerprint TEXT,expires TEXT);
  CREATE TABLE IF NOT EXISTS sources(name TEXT PRIMARY KEY,url TEXT,interval_hours INTEGER DEFAULT 24,enabled INTEGER DEFAULT 0,last_success TEXT,last_checksum TEXT,last_attempt TEXT);
+ CREATE TABLE IF NOT EXISTS public_permit_cards(document_id INTEGER PRIMARY KEY REFERENCES documents(id),checked TEXT NOT NULL,payload TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS registry_runs(id INTEGER PRIMARY KEY,regions TEXT NOT NULL,state TEXT NOT NULL, requested TEXT NOT NULL,updated TEXT NOT NULL,stats TEXT,error TEXT,auto INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS registry_snapshots(scope TEXT PRIMARY KEY,checksum TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS filters(id INTEGER PRIMARY KEY,user_id INTEGER,name TEXT,query TEXT);

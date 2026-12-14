@@ -178,6 +178,21 @@ class Handler(BaseHTTPRequestHandler):
     total=c.execute('SELECT count(*)'+base,a).fetchone()[0];missing=c.execute('SELECT count(*)'+base+' AND coalesce(o.manual_lat,o.lat) IS NULL',a).fetchone()[0];page=max(1,int(qs.get('page',['1'])[0]));items=[dict(r) for r in c.execute(sel+base+' ORDER BY '+order+' LIMIT 30 OFFSET ?',(*a,(page-1)*30))];points=[dict(r) for r in c.execute('SELECT o.id,o.title,o.status,coalesce(o.manual_lat,o.lat) lat,coalesce(o.manual_lon,o.lon) lon'+base+' AND coalesce(o.manual_lat,o.lat) IS NOT NULL LIMIT 2000',a)];return self.send(200,{'items':items,'total':total,'missing':missing,'points':points,'page':page,'map_limited':total-missing>2000})
    if path=='/api/options':
     out={k:[r[0] for r in c.execute(f'SELECT DISTINCT {k} FROM objects WHERE {k} IS NOT NULL ORDER BY {k}')] for k in ('region','locality','category','work_type','consequence','source')};out['category']=sorted(set(out['category']+[r[0] for r in c.execute("SELECT value FROM dictionaries WHERE kind='category'")]));out['type']=[r[0] for r in c.execute('SELECT DISTINCT type FROM documents WHERE type IS NOT NULL ORDER BY type')];out['state']=[r[0] for r in c.execute('SELECT DISTINCT state FROM documents WHERE state IS NOT NULL ORDER BY state')];out['users']=[dict(r) for r in c.execute('SELECT id,name FROM users')];out['region']=sorted(set(out['region'])|set(REGIONS));out['registryRegions']=REGIONS;out['stage']=STAGES;out['status']=STATES;return self.send(200,out)
+   if path.startswith('/api/permit-card/'):
+    ident=int(path.rsplit('/',1)[1])
+    d=c.execute("SELECT * FROM documents WHERE id=? AND source='edessb'",(ident,)).fetchone()
+    if not d:return self.send(404,{'error':'Документ ЄДЕССБ не знайдено'})
+    from edessb_details import search_url, fetch as fetch_card
+    h=c.execute('SELECT * FROM public_permit_cards WHERE document_id=?',(ident,)).fetchone()
+    if h and (not post or (dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(h['checked'])).total_seconds()<86400):
+     return self.send(200,json.loads(h['payload'])|{'checked':h['checked']})
+    if not post:return self.send(200,{'search':search_url(d['number'])})
+    ps=[dict(x) for x in c.execute('SELECT DISTINCT p.name,p.role,co.code FROM participants p JOIN companies co ON co.id=p.company_id WHERE p.document_id=?',(ident,))]
+    try:x=fetch_card(d['number'],ps)
+    except (OSError,ValueError) as e:return self.send(502,{'error':str(e) if isinstance(e,ValueError) else 'Портал ЄДЕССБ тимчасово не відповідає'})
+    t=now()
+    c.execute('INSERT OR REPLACE INTO public_permit_cards VALUES(?,?,?)',(ident,t,json.dumps(x,ensure_ascii=False)));c.commit()
+    return self.send(200,x|{'checked':t})
    if path.startswith('/api/object/'):
     oid=int(path.rsplit('/',1)[1]);return self.send(200,update(c,oid,u,self.body()) if post else obj_detail(c,oid))
    if path=='/api/filters':
