@@ -28,3 +28,4 @@ main{max-width:1800px;margin:0 auto;padding:22px clamp(14px,2.5vw,36px) 36px}h1{
 .admin-tools pre, .admin-tools .scroll { max-width: 100%; overflow: auto; }
 .admin-tools input[type=file] { max-width: 100%; }
 @media (max-width: 640px) { .admin .admin-tools { padding-inline: .75rem; } }
+.status-5{color:#b0e2f6;background:#153747;border-color:#32667a}

@@ -31,6 +31,8 @@ def preview_merge(c,source,target):
 def restore_object(c,o):
  keys=[k for k in o if k!='id'];c.execute('UPDATE objects SET '+','.join(k+'=?' for k in keys)+' WHERE id=?',(*[o[k] for k in keys],o['id']))
 def merge(c,u,source,target,choices,preview_hash):
+ if c.execute("SELECT 1 FROM crm_handoffs WHERE slot LIKE 'live:%' AND oid IN (?,?) LIMIT 1",(source,target)).fetchone():
+  raise ValueError('Об’єкт із передачею до Bitrix24 не можна об’єднувати без ручної звірки CRM')
  c.execute('BEGIN IMMEDIATE');p=preview_merge(c,source,target)
  if p['preview_hash']!=preview_hash:raise RuntimeError('Дані змінилися після попереднього перегляду')
  if set(choices)!=set(p['manual_conflicts']) or any(v not in ('source','target') for v in choices.values()):raise ValueError('Явно вирішіть кожен конфлікт ручних полів')

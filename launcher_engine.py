@@ -235,7 +235,7 @@ class Runtime:
     @property
     def db(self): return database_path(self.root)
     def env(self):
-        env=os.environ.copy();env['STRIDER_DB']=str(self.db);env['STRIDER_REPORTS']=str(self.root/'reports');env['STRIDER_DEMO_DB']=str(database_path(self.root,True));env['PYTHONUTF8']='1';env.pop('STRIDER_DEMO',None);return env
+        env=os.environ.copy();env['STRIDER_ROOT']=str(self.root);env['STRIDER_DB']=str(self.db);env['STRIDER_REPORTS']=str(self.root/'reports');env['STRIDER_DEMO_DB']=str(database_path(self.root,True));env['PYTHONUTF8']='1';env.pop('STRIDER_DEMO',None);return env
     def spawn(self,args,release,log,extra_env=None):
         env=self.env();env.update(extra_env or {})
         with (self.root/'logs'/log).open('ab') as f:

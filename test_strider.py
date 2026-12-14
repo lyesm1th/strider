@@ -42,6 +42,30 @@ class Tests(unittest.TestCase):
   self.assertEqual(info['actions'][1]['result'],'Огляд виконано')
   base,a,_,_=query(self.c,{'queue':['mine']},other)
   self.assertEqual(self.c.execute('SELECT count(*)'+base,a).fetchone()[0],0)
+ def test_first_claim_then_release_or_assign(self):
+  from app import map_results
+  ingest(self.c,'s',[self.r])
+  admin={'id':1,'role':'admin'};other={'id':2,'role':'manager'}
+  first=update(self.c,1,self.u,{'revision':0,'action':'take'})
+  self.assertEqual((first['owner'],first['status']),(1,'В роботі'))
+  for actor,rev,exc in ((other,0,RuntimeError),(other,1,PermissionError),(admin,1,RuntimeError)):
+   with self.assertRaises(exc):update(self.c,1,actor,{'revision':rev,'action':'take'})
+   self.c.rollback()
+  with self.assertRaises(PermissionError):update(self.c,1,other,{'revision':1,'action':'release'})
+  self.c.rollback()
+  assigned=update(self.c,1,admin,{'revision':1,'action':'assign','owner':2})
+  self.assertEqual(assigned['owner'],2)
+  def mapped(owner,status='В роботі'):
+   return map_results(self.c,{'viewport':['49,23,51,25'],'owner':[owner],'status':[status]},admin)
+  self.assertEqual(mapped('2')['groups'][0]['owner'],2)
+  self.assertEqual(mapped('1')['mapped'],0)
+  self.assertEqual(mapped('2','Новий')['mapped'],0)
+  released=update(self.c,1,other,{'revision':2,'action':'release'})
+  self.assertEqual((released['owner'],released['status']),(None,'В роботі'))
+  self.assertEqual(mapped('Невідомо')['mapped'],1)
+  self.c.execute('INSERT INTO team_disabled VALUES(?)',(2,));self.c.commit()
+  with self.assertRaises(ValueError):update(self.c,1,admin,{'revision':3,'action':'assign','owner':2})
+  self.c.rollback()
  def test_filters(self):
   ingest(self.c,'s',[self.r,self.r|{'document_id':'d2','object_id':'o2','title':'Інше'}]);update(self.c,1,self.u,{'revision':0,'action':'status','status':'Нецікавий','reason':'test'});base,a,sel,order=query(self.c,{},self.u);self.assertEqual(self.c.execute('SELECT count(*)'+base,a).fetchone()[0],1);base,a,sel,order=query(self.c,{'status':['Нецікавий']},self.u);self.assertEqual(self.c.execute('SELECT count(*)'+base,a).fetchone()[0],1)
  def test_merge_and_undo(self):

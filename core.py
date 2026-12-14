@@ -2,7 +2,7 @@ import sqlite3,json,hashlib,datetime as dt,io,csv,zipfile,os,re,unicodedata,secr
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 DB=Path(os.environ.get('STRIDER_DB','data/real.sqlite3'))
-STATES=['Новий','В роботі','Чекаємо','Опрацьований','Нецікавий']
+STATES=['Новий','В роботі','Чекаємо','Опрацьований','Нецікавий','Передано в Bitrix']
 STAGES=['Невідомо','Роботи не почались — підтверджено','Підготовчі роботи','Будується','Призупинено','Завершено/введено']
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 def kyiv_zone():
@@ -28,6 +28,8 @@ def init(c):
  CREATE TABLE IF NOT EXISTS team_note_receipts(actor INTEGER NOT NULL,nonce TEXT NOT NULL,source TEXT NOT NULL,official_id TEXT NOT NULL,PRIMARY KEY(actor,nonce));
  CREATE TABLE IF NOT EXISTS team_settings(id INTEGER PRIMARY KEY CHECK(id=1),regions TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS team_disabled(user_id INTEGER PRIMARY KEY REFERENCES users(id));
+ CREATE TABLE IF NOT EXISTS crm_previews(token TEXT PRIMARY KEY,actor INTEGER NOT NULL,oid INTEGER NOT NULL,slot TEXT NOT NULL,expires TEXT NOT NULL,payload TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS crm_handoffs(oid INTEGER NOT NULL,slot TEXT NOT NULL,state TEXT NOT NULL,lead_id INTEGER,summary TEXT NOT NULL,photo_ids TEXT NOT NULL,photo_count INTEGER NOT NULL,marker TEXT NOT NULL,updated TEXT NOT NULL,remote_note INTEGER,PRIMARY KEY(oid,slot));
  CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id),expires TEXT);
  CREATE TABLE IF NOT EXISTS objects(id INTEGER PRIMARY KEY,source TEXT NOT NULL,official_id TEXT NOT NULL,title TEXT,address TEXT,region TEXT,locality TEXT,category TEXT,work_type TEXT,consequence TEXT,lat REAL,lon REAL,manual_lat REAL,manual_lon REAL,manual_reason TEXT,stage TEXT DEFAULT 'Невідомо',stage_date TEXT,stage_note TEXT,stage_author INTEGER,start_date TEXT,status TEXT DEFAULT 'Новий',reason TEXT,owner INTEGER REFERENCES users(id),next_action TEXT,archived INTEGER DEFAULT 0,tags TEXT DEFAULT '',created TEXT,checked TEXT,changed TEXT,revision INTEGER DEFAULT 0,UNIQUE(source,official_id));
  CREATE TABLE IF NOT EXISTS documents(id INTEGER PRIMARY KEY,source TEXT,official_id TEXT,object_id INTEGER REFERENCES objects(id),number TEXT,type TEXT,state TEXT,issued TEXT,modified TEXT,url TEXT,current_hash TEXT,UNIQUE(source,official_id));

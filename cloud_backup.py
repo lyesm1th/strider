@@ -434,8 +434,9 @@ def export_portable(root, destination, *, sync_folder=False):
             copy.execute('PRAGMA journal_mode=DELETE')
             copy.execute('PRAGMA secure_delete=ON')
             tables={r[0] for r in copy.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            for table in ('sessions','import_previews'):
+            for table in ('sessions','import_previews','crm_previews'):
                 if table in tables:copy.execute('DELETE FROM '+table)
+            if 'crm_handoffs' in tables:copy.execute("DELETE FROM crm_handoffs WHERE slot='test'")
             if 'users' in tables:copy.execute("UPDATE users SET password=''")
             reports=[r[0] for r in copy.execute('SELECT filename FROM national_reports ORDER BY run_id')] if 'national_reports' in tables else []
             copy.commit()

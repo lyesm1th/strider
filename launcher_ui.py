@@ -211,12 +211,66 @@ class Window:
         menu.add_command(label='Зберегти ZIP у підключену папку',command=lambda:self.portable_export(True))
         menu.add_command(label='Відкрити ZIP резервної копії окремо…',command=self.portable_restore)
         menu.add_command(label='Командний режим LAN/VPN…',command=self.configure_team)
+        crm=tk.Menu(menu,tearoff=False)
+        crm.add_command(label='Локальна репетиція без з’єднання',command=self.crm_test)
+        crm.add_command(label='Підключити Bitrix24 лише для читання…',command=self.crm_readonly)
+        crm.add_command(label='Дозволити ручну передачу в Bitrix24…',command=self.crm_enable_write)
+        crm.add_command(label='Вимкнути передачу й читання',command=self.crm_disable)
+        menu.add_cascade(label='Інтеграція Bitrix24',menu=crm)
         menu.add_command(label='Відновити з хмари',command=self.restore)
         menu.add_command(label='Створити адміністратора',command=self.admin)
         menu.add_command(label='Автоперевірка при запуску: '+('увімкнено' if self.auto_check.get() else 'вимкнено'),command=self.toggle_startup)
         menu.add_separator();menu.add_command(label='Завершити роботу',command=self.close)
         try:menu.tk_popup(self.root.winfo_rootx()+342,self.root.winfo_rooty()+500)
         finally:menu.grab_release()
+
+    def crm_test(self):
+        if messagebox.askyesno('Bitrix24', 'Увімкнути симуляцію Bitrix24? У CRM нічого не надійде.'):
+            cfg=read_json(self.home/'config'/'crm.json',{});cfg.update(mode='test',write_enabled=False)
+            atomic_json(self.home/'config'/'crm.json',cfg)
+            self.status.set('Bitrix24: локальна симуляція. Оновіть вкладку Strider.')
+
+    def crm_disable(self):
+        cfg=read_json(self.home/'config'/'crm.json',{})
+        cfg.update(mode='off',write_enabled=False)
+        atomic_json(self.home/'config'/'crm.json',cfg)
+        self.status.set('Bitrix24: вимкнено.')
+
+    def crm_readonly(self):
+        import re
+        from credentials import BitrixTransport,save_bitrix
+        key=simpledialog.askstring('Bitrix24','Код одиночного текстового поля ліда для ID Strider (UF_CRM_…):',parent=self.root)
+        if not key:return
+        secret=simpledialog.askstring('Bitrix24','Вхідний HTTPS-вебхук (вводьте лише тут, не в чаті):',show='*',parent=self.root)
+        if not secret:return
+        mapping=simpledialog.askstring('Відповідальні Bitrix24','Пари ID Strider=ID Bitrix24 через кому. Необов’язково для читання:',parent=self.root)
+        if mapping is None:return
+        try:
+            owners={}
+            for raw in mapping.split(','):
+                raw=raw.strip()
+                if not raw:continue
+                if not re.fullmatch(r'[1-9]\d{0,17}\s*=\s*[1-9]\d{0,17}',raw):raise ValueError('Формат: 2=37,3=42')
+                a,b=map(int,raw.split('='));owners[str(a)]=b
+            gateway=BitrixTransport(secret.strip(),key.strip())
+        except (OSError,RuntimeError,ValueError) as err:
+            messagebox.showerror('Bitrix24',str(err));return
+        def connect_crm():
+            result=gateway.preflight()
+            save_bitrix(self.home,secret.strip(),key.strip())
+            atomic_json(self.home/'config'/'crm.json',{'mode':'live','key_field':result['key_field'],'owners':owners,'write_enabled':False})
+            return result
+        self.submit('crm-readonly',connect_crm)
+
+    def crm_enable_write(self):
+        cfg=read_json(self.home/'config'/'crm.json',{})
+        if cfg.get('mode')!='live' or not cfg.get('owners'):
+            messagebox.showerror('Bitrix24','Спершу підключіть режим читання й задайте відповідність ID менеджерів.');return
+        if not messagebox.askyesno('Bitrix24','Дозволити створення або прив’язку картки та передачу фото лише після явного підтвердження під кожним об’єктом? Нічого не буде відправлено зараз.'):
+            return
+        cfg['write_enabled']=True
+        atomic_json(self.home/'config'/'crm.json',cfg)
+        self.status.set('Bitrix24: ручний запис дозволено. Оновіть вкладку Strider.')
 
     def configure_team(self):
         import ipaddress
@@ -372,6 +426,9 @@ class Window:
                     self.cloud_status(val)
                     self.status.set('R2 підключено. Тест запису та читання пройдено.')
                     messagebox.showinfo('Strider', 'Підключення R2 підтверджено. Стан першої копії показаний у лаунчері.')
+                elif kind == 'crm-readonly':
+                    self.status.set('Bitrix24: читання перевірено; запис вимкнено.')
+                    messagebox.showinfo('Bitrix24','Зчитування поля й пошук по ньому пройшли. Право створення ліда та доступ до фото ще не перевіряли.')
                 elif kind == 'portable-restore':
                     folder=Path(val['path'])
                     self.status.set('Копію відновлено окремо. Робоча база не змінена.')

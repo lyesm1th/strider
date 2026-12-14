@@ -45,6 +45,7 @@ def query(c,p,user):
  if vals('unknown_date'):add('NOT EXISTS(SELECT 1 FROM documents d WHERE d.object_id=o.id AND d.issued IS NOT NULL)')
  if vals('queue'):
   q=vals('queue')[0]
+  if q in ('mine','today','late'):add("o.status!='Передано в Bitrix'")
   if q=='priority':add('o.priority=1')
   if q=='new':add("o.status='Новий'")
   if q=='mine':add("((o.owner=? AND o.status IN ('В роботі','Чекаємо')) OR EXISTS(SELECT 1 FROM actions a WHERE a.object_id=o.id AND a.assignee=? AND a.closed IS NULL))",user['id'],user['id'])
@@ -71,7 +72,7 @@ def map_results(c,p,user):
  base,a,_,_=query(c,p,user)
  # Inclusive outer boundaries; max-edge points belong to the last cell.
  cte=f"""WITH visible AS (
-   SELECT o.id,o.title,o.status,o.priority,{LAT} AS lat,{LON} AS lon,
+   SELECT o.id,o.title,o.status,o.priority,o.owner,{LAT} AS lat,{LON} AS lon,
     min({MAP_COLS-1},max(0,cast(({LON}-?)*{MAP_COLS}/? AS integer))) AS gx,
     min({MAP_ROWS-1},max(0,cast(({LAT}-?)*{MAP_ROWS}/? AS integer))) AS gy
    {base} AND {LAT} BETWEEN ? AND ? AND {LON} BETWEEN ? AND ?
@@ -83,12 +84,14 @@ def map_results(c,p,user):
   if not (0<=x<MAP_COLS and 0<=y<MAP_ROWS):raise ValueError('Невірна група карти')
   cursor=max(0,int((p.get('after') or ['0'])[0]))
   if cursor>2**63-1:raise ValueError('Невірна сторінка групи')
-  rows=[dict(r) for r in c.execute(cte+'SELECT id,title,status,priority FROM visible WHERE gx=? AND gy=? AND id>? ORDER BY id LIMIT 51',(*args,x,y,cursor))]
+  rows=[dict(r) for r in c.execute(cte+'SELECT id,title,status,priority,owner FROM visible WHERE gx=? AND gy=? AND id>? ORDER BY id LIMIT 51',(*args,x,y,cursor))]
   return {'items':rows[:50],'next':rows[49]['id'] if len(rows)>50 else None}
  groups=[dict(r) for r in c.execute(cte+'''SELECT gx,gy,count(*) AS size,avg(lat) AS lat,avg(lon) AS lon,
     CASE WHEN count(*)=1 THEN max(id) END AS id,
     CASE WHEN count(*)=1 THEN max(title) END AS title,
-    CASE WHEN count(*)=1 THEN max(status) END AS status, sum(priority) AS priority
+    CASE WHEN count(*)=1 THEN max(status) END AS status,
+    CASE WHEN count(owner)=count(*) AND min(owner)=max(owner) THEN max(owner) END AS owner,
+    (count(DISTINCT owner)+(count(*)>count(owner)))>1 AS mixed_owner, sum(priority) AS priority
     FROM visible GROUP BY gx,gy ORDER BY gy,gx''',args)]
  return {'groups':groups,'mapped':sum(g['size'] for g in groups)}
 
@@ -114,6 +117,7 @@ def update(c,oid,u,b):
   if prior:
    if tuple(prior)!=(o['source'],o['official_id']):raise ValueError('Запис уже належить іншій картці')
    c.rollback();return obj_detail(c,oid)
+ if o['status']==CRM_STATUS:raise PermissionError('Подальше опрацювання цього об’єкта ведеться в Bitrix24')
  if nonce is None and o['revision']!=b.get('revision'):raise RuntimeError('Картку змінив колега. Оновіть її перед збереженням.')
  other_card=u['role']=='manager' and o['owner'] not in (None,u['id'])
  if other_card and action not in ('note','edit_note','close','reschedule'):raise PermissionError('Картка іншого менеджера')
@@ -130,7 +134,15 @@ def update(c,oid,u,b):
  if action=='priority':
   if not isinstance(b.get('priority'),bool):raise ValueError('Невірний пріоритет')
   fields={'priority':int(b['priority'])}
- elif action=='take':fields={'owner':u['id'],'status':'В роботі'}
+ elif action=='take':
+  if o['archived']:raise ValueError('Спочатку поверніть картку з архіву')
+  if o['owner'] is not None:raise RuntimeError('Картка вже має відповідального')
+  fields={'owner':u['id']}
+  if o['status']=='Новий':fields['status']='В роботі'
+ elif action=='release':
+  if o['owner'] is None:raise ValueError('Картка не має відповідального')
+  fields={'owner':None}
+
  elif action=='note':
   text=str(b.get('text','')).strip()
   if not text:raise ValueError('Введіть примітку')
@@ -150,7 +162,7 @@ def update(c,oid,u,b):
   c.execute("INSERT INTO contact_jobs(company_id,requested,requested_by,status) VALUES(?,?,?,'pending') ON CONFLICT(company_id) DO UPDATE SET requested=excluded.requested,requested_by=excluded.requested_by,status='pending'",(cid,now(),u['id']))
  elif action=='status':
   s=b.get('status');reason=str(b.get('reason','')).strip();due=b.get('next_action')
-  if s not in STATES:raise ValueError('Невідомий статус')
+  if s not in STATES or s==CRM_STATUS:raise ValueError('Невідомий статус')
   if s=='Нецікавий' and not reason:raise ValueError('Вкажіть причину')
   if s=='Чекаємо' and not due:raise ValueError('Вкажіть дату перевірки')
   fields={'status':s,'reason':reason}
@@ -176,7 +188,9 @@ def update(c,oid,u,b):
   fields={'manual_lat':lat,'manual_lon':lon,'manual_reason':reason}
  elif action=='assign':
   if u['role']=='manager':raise PermissionError('Потрібні права керівника')
-  fields={'owner':int(b['owner']) if b.get('owner') else None}
+  owner=int(b['owner']) if b.get('owner') else None
+  if owner is not None and not c.execute("SELECT 1 FROM users WHERE id=? AND role IN ('admin','manager') AND id NOT IN (SELECT user_id FROM team_disabled)",(owner,)).fetchone():raise ValueError('Оберіть активного відповідального')
+  fields={'owner':owner}
  elif action=='archive':fields={'archived':int(bool(b.get('archived')))}
  elif action=='tags':fields={'tags':str(b.get('tags',''))[:1000]}
  else:raise ValueError('Невідома дія')
@@ -229,9 +243,9 @@ def object_media_path():
  return (db.parent.parent if db.parent.name=='database' else db.parent)/'media.sqlite3'
 
 def object_photos(c,u,oid):
- o=c.execute('SELECT source,official_id,owner,archived,merged_into FROM objects WHERE id=?',(oid,)).fetchone()
+ o=c.execute('SELECT source,official_id,owner,archived,merged_into,status FROM objects WHERE id=?',(oid,)).fetchone()
  if not o or o['merged_into']:raise LookupError('Об’єкт не знайдено')
- writable=not o['archived'] and (u['role']!='manager' or o['owner'] in (None,u['id']))
+ writable=not o['archived'] and o['status']!=CRM_STATUS and (u['role']!='manager' or o['owner'] in (None,u['id']))
  return (oid,o['source'],o['official_id']),writable
 
 def photo_request(handler,c,u,post,oid,photo_id):
@@ -240,7 +254,7 @@ def photo_request(handler,c,u,post,oid,photo_id):
  if os.environ.get('STRIDER_DEMO')=='1':raise PermissionError('Фото недоступні в деморежимі')
  key,writable=object_photos(c,u,oid)
  if getattr(handler.server,'team',False):
-  writable=not c.execute('SELECT archived FROM objects WHERE id=?',(oid,)).fetchone()[0]
+  row=c.execute('SELECT archived,status FROM objects WHERE id=?',(oid,)).fetchone();writable=not row['archived'] and row['status']!=CRM_STATUS
  if post and not writable:raise PermissionError('Немає права змінювати фото цієї картки')
  image=None
  if post:
@@ -365,6 +379,208 @@ class TeamServer(ThreadingHTTPServer):
             self.failures[ip]=(since,n+1)
             return True
 
+CRM_STATUS='Передано в Bitrix'
+CRM_SOURCE='STRIDER'
+CRM_TEMPLATE='strider:'
+
+def crm_env():
+ from cloud_backup import read_json
+ root=os.environ.get('STRIDER_ROOT')
+ if root:
+  options=read_json(Path(root)/'config'/'crm.json',{})
+ else:options={}
+ if os.environ.get('STRIDER_CRM_TEST')=='1':options={'mode':'test'}
+ mode=options.get('mode','off')
+ return options if mode in ('test','live') else {'mode':'off'}
+
+CRM_TEST_GATEWAY=None
+CRM_TEST_LOCK=threading.Lock()
+def crm_gateway(options):
+ global CRM_TEST_GATEWAY
+ from credentials import BitrixTransport, FakeBitrixTransport, load_bitrix
+ if options['mode']=='test':
+  with CRM_TEST_LOCK:
+   if CRM_TEST_GATEWAY is None:CRM_TEST_GATEWAY=FakeBitrixTransport()
+   return CRM_TEST_GATEWAY,'test',''
+ if options['mode']!='live' or not os.environ.get('STRIDER_ROOT'):raise PermissionError('Інтеграцію не підключено')
+ secret=load_bitrix(os.environ['STRIDER_ROOT'])
+ if not secret:raise PermissionError('Збережіть доступ у лаунчері адміністратора')
+ gateway=BitrixTransport(secret,options['key_field'])
+ host=urlparse(secret).hostname
+ return gateway,'live:'+host,'https://'+host
+
+def crm_ident(c,oid):
+ row=c.execute('SELECT source,official_id FROM objects WHERE id=?',(oid,)).fetchone()
+ return CRM_TEMPLATE+hashlib.sha256(json.dumps(list(row),ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+
+def crm_receipt(c,oid,slot,base):
+ if slot is None:return None
+ r=c.execute('SELECT state,lead_id,remote_note,photo_count FROM crm_handoffs WHERE oid=? AND slot=?',(oid,slot)).fetchone()
+ if not r:return None
+ lead=r['lead_id']
+ return {'state':r['state'],'lead_id':lead,'url':f'{base}/crm/lead/details/{lead}/' if lead and base else None,
+         'photos':('done' if r['remote_note'] else 'pending') if r['photo_count'] else 'none',
+         'message':{'creating':'Передача триває; повторне створення заблоковано',
+                    'uncertain':'Результат створення невідомий. Спочатку звірте картку, не створюйте повторно.',
+                    'linked':'Картку прив’язано; зведення або фото ще не підтверджені',
+                    'attached':'Передачу підтверджено',
+                    'attaching':'Матеріали передаються; повтор заблоковано',
+                    'attachment_uncertain':'Результат завантаження невідомий. Повтор спершу перевірить запис у CRM.'}.get(r['state'],'')}
+
+def crm_photo_bytes(oid,o,ids):
+ from contextlib import closing
+ if not isinstance(ids,list) or len(ids)>3 or len(set(str(x) for x in ids))!=len(ids):raise ValueError('Виберіть до трьох фото')
+ if not ids:return []
+ path=object_media_path()
+ if not path.is_file():raise ValueError('Вибрані фото відсутні')
+ with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=5)) as media:
+  out=[]
+  for pid in ids:
+   if not isinstance(pid,str) or not re.fullmatch(r'[a-f0-9]{32}',pid):raise ValueError('Невірний ідентифікатор фото')
+   row=media.execute('SELECT image FROM photos WHERE id=? AND oid=? AND source=? AND official_id=?',(pid,oid,o['source'],o['official_id'])).fetchone()
+   if not row:raise ValueError('Фото видалено або воно належить іншому об’єкту')
+   out.append(('strider-'+pid+'.jpg',row[0]))
+  if sum(len(x[1]) for x in out)>5*1024**2:raise ValueError('Виберіть фото загалом до 5 МіБ')
+  return out
+
+def crm_state(c,oid,slot,state,**fields):
+ fields={'state':state,'updated':now(),**fields}
+ c.execute('UPDATE crm_handoffs SET '+','.join(k+'=?' for k in fields)+' WHERE oid=? AND slot=?',(*fields.values(),oid,slot))
+ c.commit()
+
+def crm_attach(c,u,o,oid,slot,base,gateway):
+ from credentials import BitrixFailure
+ c.execute('BEGIN IMMEDIATE')
+ r=c.execute('SELECT * FROM crm_handoffs WHERE oid=? AND slot=?',(oid,slot)).fetchone()
+ if not r or not r['lead_id']:raise ValueError('Немає підтвердженої CRM-картки')
+ if r['state']=='attached':c.rollback();return crm_receipt(c,oid,slot,base)
+ if r['state']=='attaching':raise RuntimeError('Завантаження вже триває; повтор не запускається')
+ prior=r['state'];ids=json.loads(r['photo_ids'])
+ files=crm_photo_bytes(oid,o,ids)
+ marker=r['marker'];lead=r['lead_id']
+ crm_state(c,oid,slot,'attaching')
+ try:
+  existing=gateway.lookup_receipt(lead,marker)
+  if len(existing)>1:raise RuntimeError('У CRM знайдено кілька квитанцій. Потрібна ручна звірка.')
+  if not existing and prior=='attachment_uncertain':
+   # An empty search immediately after a failed request is not proof of non-delivery.
+   crm_state(c,oid,slot,'attachment_uncertain')
+   return crm_receipt(c,oid,slot,base)
+  saved=existing[0] if existing else gateway.attach(lead,r['summary'],files,marker)
+  crm_state(c,oid,slot,'attached',remote_note=saved)
+ except BitrixFailure as e:
+  crm_state(c,oid,slot,'attachment_uncertain' if e.uncertain or prior=='attachment_uncertain' else 'linked')
+ except Exception:
+  crm_state(c,oid,slot,'attachment_uncertain')
+  raise
+ return crm_receipt(c,oid,slot,base)
+
+def crm_action(c,u,oid,options,b=None):
+ from credentials import BitrixFailure
+ o=c.execute('SELECT * FROM objects WHERE id=?',(oid,)).fetchone()
+ if not o or o['merged_into'] or o['archived']:raise LookupError('Діючий об’єкт не знайдено')
+ if u['role']=='manager' and o['owner']!=u['id']:raise PermissionError('Спершу візьміть цей об’єкт в роботу')
+ mode=options['mode']
+ if mode=='off':return {'mode':'off','receipt':None}
+ gateway,slot,base=crm_gateway(options)
+ if b is None:return {'mode':mode,'receipt':crm_receipt(c,oid,slot,base)}
+ action=b.get('action');key=crm_ident(c,oid)
+ if action=='reset_test':
+  if mode!='test' or u['role']!='admin' or b.get('confirm') is not True:raise PermissionError('Скидання лише для адміністратора в тестовому контурі')
+  c.execute("DELETE FROM crm_handoffs WHERE oid=? AND slot='test' AND state NOT IN ('creating','attaching')",(oid,))
+  c.execute("DELETE FROM crm_previews WHERE oid=? AND slot='test'",(oid,))
+  c.commit();return {'receipt':crm_receipt(c,oid,slot,base)}
+ if action=='preview':
+  from datetime import timedelta
+  if b.get('approved') is not True:raise ValueError('Підтвердьте, що перевірили об’єкт і контакт')
+  contact=b.get('contact')
+  if not isinstance(contact,dict):raise ValueError('Потрібен контакт')
+  nm=str(contact.get('name','')).strip()[:160];p=str(contact.get('phone','')).strip()
+  e=str(contact.get('email','')).strip().lower()[:240];company=str(contact.get('company','')).strip()[:180]
+  digits=re.sub(r'[ ()\-]','',p)
+  if re.fullmatch(r'0\d{9}',digits):digits='+38'+digits
+  if not nm or not re.fullmatch(r'\+[1-9]\d{7,14}',digits):raise ValueError('Вкажіть ім’я або назву контакту й перевірений номер у міжнародному форматі')
+  if e and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',e):raise ValueError('Перевірте адресу електронної пошти')
+  if not (o['title'] or '').strip() or not (o['address'] or '').strip():raise ValueError('Для передачі підтвердьте назву й адресу об’єкта')
+  ids=b.get('photo_ids',[]);crm_photo_bytes(oid,o,ids)
+  owner=o['owner']
+  assignee=options.get('owners',{}).get(str(owner)) if mode=='live' else owner or u['id']
+  existing=gateway.find_key(key);matches=gateway.candidates(digits,e or None)
+  candidate_ids=list(dict.fromkeys(existing+matches.get('LEAD',[])))[:12]
+  candidates=[gateway.lead_summary(i)|{'exact':i in existing} for i in candidate_ids]
+  title='Strider · '+str(o['title'])[:170]
+  summary=str(b.get('note','')).strip()[:4000]
+  body=f"Об’єкт: {str(o['title'])[:300]}\nАдреса: {str(o['address'])[:400]}\nПеревірений контакт: {nm} · {digits}"
+  if summary:body+='\nПідсумок: '+summary
+  fields={'TITLE':title,'NAME':nm,'PHONE':[{'VALUE':digits,'VALUE_TYPE':'WORK'}],
+          'COMMENTS':body}
+  fields['ADDRESS']=str(o['address'])[:250]
+  if company:fields['COMPANY_TITLE']=company
+  if assignee:fields['ASSIGNED_BY_ID']=int(assignee)
+  if e:fields['EMAIL']=[{'VALUE':e,'VALUE_TYPE':'WORK'}]
+  may_create=not existing and bool(assignee) and len(matches.get('LEAD',[]))<12
+  token=secrets.token_urlsafe(28)
+  preview={'fields':fields,'rev':o['revision'],'summary':body,'ids':ids,'candidates':candidate_ids,'exact':existing,'may_create':may_create}
+  c.execute('DELETE FROM crm_previews WHERE expires<=? OR (actor=? AND oid=? AND slot=?)',(now(),u['id'],oid,slot))
+  c.execute('INSERT INTO crm_previews VALUES(?,?,?,?,?,?)',(token,u['id'],oid,slot,(dt.datetime.now(dt.timezone.utc)+timedelta(minutes=15)).isoformat(),json.dumps(preview,ensure_ascii=False)))
+  c.commit()
+  return {'token':token,'fields':{'title':title,'object_title':o['title'],'address':o['address'],'name':nm,'phone':digits,'email':e,'company':company,'responsible':assignee},'candidates':candidates,'matches':matches,'photo_count':len(ids),'may_create':may_create}
+ if mode=='live' and action in ('submit','retry_photos') and (not options.get('write_enabled') or b.get('confirm_live') is not True):raise PermissionError('Живий запис не увімкнено або не підтверджено')
+ if action=='retry_photos':return {'receipt':crm_attach(c,u,o,oid,slot,base,gateway)}
+ if action=='reconcile':
+  current=c.execute('SELECT * FROM crm_handoffs WHERE oid=? AND slot=?',(oid,slot)).fetchone()
+  if not current or current['state'] not in ('creating','uncertain'):return {'receipt':crm_receipt(c,oid,slot,base)}
+  matches=gateway.find_key(key)
+  if len(matches)!=1:return {'receipt':crm_receipt(c,oid,slot,base)}
+  crm_state(c,oid,slot,'linked',lead_id=matches[0]);crm_mark(c,u,oid,slot,matches[0])
+  return {'receipt':crm_receipt(c,oid,slot,base)}
+ if action!='submit':raise ValueError('Невідома дія передачі')
+ prev=c.execute('SELECT payload FROM crm_previews WHERE token=? AND actor=? AND oid=? AND slot=? AND expires>?',(str(b.get('token','')),u['id'],oid,slot,now())).fetchone()
+ old=crm_receipt(c,oid,slot,base)
+ if old:return {'receipt':old}
+ if not prev:raise ValueError('Спочатку перегляньте й підтвердьте передачу')
+ preview=json.loads(prev['payload'])
+ decision=b.get('decision')
+ if decision=='create':
+  if not preview['may_create']:raise ValueError('Новий лід не дозволено: перевірте відповідального або наявну картку')
+  lead=None
+ elif decision=='link':
+  lead=int(b.get('remote_id',0))
+  if lead not in preview['candidates']:raise ValueError('Оберіть CRM-картку з результатів звірки')
+  if preview['exact'] and lead not in preview['exact']:raise ValueError('Для об’єкта вже відома інша точна CRM-картка')
+ else:raise ValueError('Потрібне рішення щодо передачі')
+ crm_photo_bytes(oid,o,preview['ids'])
+ c.execute('BEGIN IMMEDIATE')
+ if c.execute('SELECT 1 FROM crm_handoffs WHERE oid=? AND slot=?',(oid,slot)).fetchone():
+  c.rollback();return {'receipt':crm_receipt(c,oid,slot,base)}
+ rev=c.execute('SELECT revision FROM objects WHERE id=?',(oid,)).fetchone()[0]
+ if preview['rev']!=rev:raise RuntimeError('Картка змінилась. Оновіть попередній перегляд.')
+ marker='STRIDER-TRANSFER-'+secrets.token_hex(16)
+ c.execute('INSERT INTO crm_handoffs(oid,slot,state,lead_id,summary,photo_ids,photo_count,marker,updated) VALUES(?,?,?,?,?,?,?,?,?)',(oid,slot,'creating',None,preview['summary'],json.dumps(preview['ids']),len(preview['ids']),marker,now()))
+ c.commit()
+ if lead is None:
+  try:
+   exact=gateway.find_key(key)
+   if len(exact)>1:raise RuntimeError('Потрібна ручна звірка кількох збігів ключа')
+   lead=exact[0] if exact else gateway.create(preview['fields'],key)
+  except BitrixFailure as err:
+   if err.uncertain:
+    crm_state(c,oid,slot,'uncertain')
+    return {'receipt':crm_receipt(c,oid,slot,base)}
+   c.execute('DELETE FROM crm_handoffs WHERE oid=? AND slot=? AND state=?',(oid,slot,'creating'));c.commit()
+   raise
+  except Exception:
+   crm_state(c,oid,slot,'uncertain');raise
+ crm_state(c,oid,slot,'linked',lead_id=lead)
+ crm_mark(c,u,oid,slot,lead)
+ return {'receipt':crm_attach(c,u,o,oid,slot,base,gateway)}
+
+def crm_mark(c,u,oid,slot,lead):
+ if slot=='test':return
+ c.execute('UPDATE objects SET status=?,revision=revision+1 WHERE id=? AND status!=?',(CRM_STATUS,oid,CRM_STATUS))
+ audit(c,oid,u['id'],'crm_handoff',{}, {'id':lead})
+ c.commit()
+
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
  def send(self,status,data,kind='application/json; charset=utf-8',headers=None):
@@ -400,10 +616,27 @@ class Handler(BaseHTTPRequestHandler):
    if not u:return self.send(401,{'error':'Увійдіть у систему'})
    if path=='/api/logout' and post:
     token=SimpleCookie(self.headers.get('Cookie',''))['sid'].value;c.execute('DELETE FROM sessions WHERE token=?',(token,));c.commit();return self.send(200,{'ok':True},headers={'Set-Cookie':'sid=; Max-Age=0; Path=/'})
+   if path=='/api/crm/settings' and not post:
+    options=crm_env()
+    if os.environ.get('STRIDER_DEMO')=='1':options={'mode':'off'}
+    return self.send(200,{'mode':options['mode'],'write_enabled':bool(options.get('write_enabled')),'max_photos':3})
+   if path=='/api/crm/preflight' and not post:
+    if u['role']!='admin':raise PermissionError('Потрібні права адміністратора')
+    options=crm_env();gateway,slot,base=crm_gateway(options)
+    return self.send(200,{'mode':options['mode'],'check':gateway.preflight()})
+   if re.fullmatch(r'/api/crm/object/[1-9][0-9]{0,17}',path):
+    if os.environ.get('STRIDER_DEMO')=='1':raise PermissionError('Передача вимкнена в деморежимі')
+    options=crm_env()
+    if options['mode']=='off' and post:raise PermissionError('Інтеграцію вимкнено')
+    from credentials import BitrixFailure
+    try:
+     if post and int(self.headers.get('Content-Length','0'))>65536:raise ValueError('Запит завеликий')
+     return self.send(200,crm_action(c,u,int(path.rsplit('/',1)[1]),options,self.body() if post else None))
+    except BitrixFailure as err:return self.send(502,{'error':str(err)})
    if path=='/api/my-actions' and not post:
     rows=c.execute("""SELECT a.id,a.object_id,a.title,a.due,o.title object_title,o.region
                      FROM actions a JOIN objects o ON o.id=a.object_id
-                     WHERE a.closed IS NULL AND a.assignee=? AND o.merged_into IS NULL AND o.archived=0
+                     WHERE a.closed IS NULL AND a.assignee=? AND o.merged_into IS NULL AND o.archived=0 AND o.status!='Передано в Bitrix'
                      ORDER BY a.due,a.id LIMIT 101""",(u['id'],)).fetchall()
     return self.send(200,{'today':today(),'items':[dict(x) for x in rows[:100]],'more':len(rows)>100})
    if path=='/api/team-scope' and not post:return self.send(200,{'regions':team_snapshot(c)['regions']})
