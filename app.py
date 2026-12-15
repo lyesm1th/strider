@@ -64,6 +64,35 @@ def query(c,p,user):
 MAP_COLS,MAP_ROWS=24,16
 LAT="coalesce(o.manual_lat,o.lat)"
 LON="coalesce(o.manual_lon,o.lon)"
+def map_contractor_flags(c,items):
+ # Only the visible cluster page. Never return phone values or take a
+ # developer/customer's contact as evidence of a contractor's contact.
+ if not items:return
+ slots=','.join('?' for _ in items)
+ role="IN ('підрядник','генпідрядник','генпідрядник за документом','генеральний підрядник','підрядна організація','генпідрядна організація')"
+ rows=c.execute(f"""WITH docs AS (
+   SELECT id,object_id,current_hash FROM documents WHERE object_id IN ({slots})
+ ), identified AS (
+   SELECT d.object_id,co.code FROM docs d
+    JOIN versions v ON v.document_id=d.id AND v.hash=d.current_hash
+    JOIN participants p ON p.document_id=d.id AND p.version_id=v.id
+    JOIN companies co ON co.id=p.company_id WHERE norm(p.role) {role}
+   UNION
+   SELECT d.object_id,json_extract(j.value,'$.code') FROM docs d
+    JOIN public_permit_cards card ON card.document_id=d.id
+    CROSS JOIN json_each(CASE WHEN json_valid(card.payload) THEN card.payload END,'$.companies') j
+    WHERE CASE WHEN j.type='object' THEN norm(json_extract(j.value,'$.role')) END {role}
+ )
+ SELECT i.object_id, MAX(EXISTS(
+    SELECT 1 FROM companies co JOIN contacts t ON t.company_id=co.id
+    WHERE co.code=i.code AND t.kind='phone' AND length(trim(t.value))>0
+ )) AS phone FROM identified i
+ WHERE length(i.code)=8 AND i.code NOT GLOB '*[^0-9]*' GROUP BY i.object_id""",tuple(x['id'] for x in items))
+ found={x['object_id']:bool(x['phone']) for x in rows}
+ for x in items:
+  x['contractor_code']=x['id'] in found
+  x['contractor_phone']=found.get(x['id'],False)
+
 def map_results(c,p,user):
  try:s,w,n,e=map(float,(p.get('viewport') or [''])[0].split(','))
  except ValueError:raise ValueError('Невірні межі карти')
@@ -72,7 +101,7 @@ def map_results(c,p,user):
  base,a,_,_=query(c,p,user)
  # Inclusive outer boundaries; max-edge points belong to the last cell.
  cte=f"""WITH visible AS (
-   SELECT o.id,o.title,o.status,o.priority,o.owner,{LAT} AS lat,{LON} AS lon,
+   SELECT o.id,o.title,o.status,o.priority,o.owner,coalesce(nullif(o.manual_category,''),o.category) AS category,{LAT} AS lat,{LON} AS lon,
     min({MAP_COLS-1},max(0,cast(({LON}-?)*{MAP_COLS}/? AS integer))) AS gx,
     min({MAP_ROWS-1},max(0,cast(({LAT}-?)*{MAP_ROWS}/? AS integer))) AS gy
    {base} AND {LAT} BETWEEN ? AND ? AND {LON} BETWEEN ? AND ?
@@ -84,8 +113,9 @@ def map_results(c,p,user):
   if not (0<=x<MAP_COLS and 0<=y<MAP_ROWS):raise ValueError('Невірна група карти')
   cursor=max(0,int((p.get('after') or ['0'])[0]))
   if cursor>2**63-1:raise ValueError('Невірна сторінка групи')
-  rows=[dict(r) for r in c.execute(cte+'SELECT id,title,status,priority,owner FROM visible WHERE gx=? AND gy=? AND id>? ORDER BY id LIMIT 51',(*args,x,y,cursor))]
-  return {'items':rows[:50],'next':rows[49]['id'] if len(rows)>50 else None}
+  rows=[dict(r) for r in c.execute(cte+'SELECT id,title,status,priority,owner,category FROM visible WHERE gx=? AND gy=? AND id>? ORDER BY id LIMIT 51',(*args,x,y,cursor))]
+  items=rows[:50];map_contractor_flags(c,items)
+  return {'items':items,'next':items[-1]['id'] if len(rows)>50 else None}
  groups=[dict(r) for r in c.execute(cte+'''SELECT gx,gy,count(*) AS size,avg(lat) AS lat,avg(lon) AS lon,
     CASE WHEN count(*)=1 THEN max(id) END AS id,
     CASE WHEN count(*)=1 THEN max(title) END AS title,

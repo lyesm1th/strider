@@ -160,7 +160,7 @@ class Window:
         for root in filter(None,roots):
             edge=Path(root)/'Microsoft'/'Edge'/'Application'/'msedge.exe'
             if edge.is_file():
-                return subprocess.Popen([str(edge),'--app='+self.runtime.url,
+                return subprocess.Popen([str(edge),'--app='+self.runtime.url+'?desktop=1',
                                          '--user-data-dir='+str(self.runtime.root/'launcher'/'browser-profile'),
                                          '--no-first-run'],creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         messagebox.showerror('Strider','Для окремого вікна Strider потрібен Microsoft Edge.')

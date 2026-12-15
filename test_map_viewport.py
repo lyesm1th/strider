@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from app import map_results,query,MAP_COLS,MAP_ROWS
-from core import connect,init
+from core import connect,init,ingest
 
 class ViewportTest(unittest.TestCase):
     def setUp(self):
@@ -67,6 +67,33 @@ class ViewportTest(unittest.TestCase):
         self.assertNotIn('source',page['items'][0])
         base,args,_,_=query(self.c,{'no_coords':['1']},self.user)
         self.assertIn(('Склад без точки','municipal'),[tuple(r) for r in self.c.execute('SELECT o.title,o.source '+base,args)])
+    def test_cluster_details_only_credit_the_current_contractor(self):
+        ingest(self.c,'official',[
+            {'document_id':'yes','object_id':'yes','title':'Цех','category':'Промисловість','lat':48,'lon':28,
+             'modified':'2026-01-02','participants':[{'name':'Генпідряд','code':'10000001','role':'Генпідрядник за документом'}]},
+            {'document_id':'no','object_id':'no','title':'Склад','category':'Комерція','lat':48,'lon':28,
+             'modified':'2026-01-02','participants':[{'name':'Замовник','code':'10000002','role':'Замовник'}]},
+            {'document_id':'early','object_id':'early','title':'Школа','lat':48,'lon':28,
+             'modified':'2026-01-02','participants':[{'name':'Старий генпідряд','code':'10000001','role':'Генпідрядник'}]},
+            {'document_id':'cached','object_id':'cached','title':'Ангар','category':'Склад/логістика','lat':48,'lon':28,
+             'modified':'2026-01-02'},
+        ])
+        ingest(self.c,'official',[{'document_id':'early','object_id':'early','title':'Школа','lat':48,'lon':28,'modified':'2026-01-03'}])
+        self.c.execute("INSERT INTO contacts(company_id,kind,value) SELECT id,'phone','+380000000001' FROM companies")
+        self.c.execute("UPDATE objects SET manual_category='Житло' WHERE official_id='no'")
+        self.c.execute("""INSERT INTO public_permit_cards(document_id,checked,payload)
+                         SELECT id,'2026-12-15','{"companies":[{"role":"Генпідрядник","code":"10000007"}]}'
+                         FROM documents WHERE official_id='cached'""")
+        data=self.ask('47.9,27.9,48.1,28.1')
+        g=data['groups'][0]
+        self.assertNotIn('contractor_code',g)
+        items=self.ask('47.9,27.9,48.1,28.1',cell=f"{g['gx']},{g['gy']}")['items']
+        by={o['title']:(o['category'],o['contractor_phone'],o['contractor_code']) for o in items}
+        self.assertEqual(by['Цех'],('Промисловість',True,True))
+        self.assertEqual(by['Склад'],('Житло',False,False))
+        self.assertEqual(by['Школа'][1:],(False,False))
+        self.assertEqual(by['Ангар'],('Склад/логістика',False,True))
+        self.assertNotIn('+380000000001',str(items))
     def test_reject_invalid_extents_and_cells(self):
         for x in ('nan,22,53,41','44,22,44,41','44,22,53,999','44,22,53','44,41,53,22'):
             with self.subTest(x=x),self.assertRaises(ValueError):self.ask(x)

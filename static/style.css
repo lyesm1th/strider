@@ -29,3 +29,9 @@ main{max-width:1800px;margin:0 auto;padding:22px clamp(14px,2.5vw,36px) 36px}h1{
 .admin-tools input[type=file] { max-width: 100%; }
 @media (max-width: 640px) { .admin .admin-tools { padding-inline: .75rem; } }
 .status-5{color:#b0e2f6;background:#153747;border-color:#32667a}
+
+#mapcanvas .interactive-map{cursor:grab;touch-action:none;user-select:none}#mapcanvas .interactive-map.dragging,#mapcanvas .interactive-map.dragging .point{cursor:grabbing}#mapcanvas .interactive-map:focus-visible{outline:2px solid #e9ad5e;outline-offset:3px}#mapControls{margin:0 0 8px}
+
+.cluster-cards{display:grid;gap:8px;margin:8px 0}.cluster-card{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;width:100%;margin:0;text-align:left;border:1px solid #e3d7ea28;border-radius:12px;padding:10px 12px;background:#27242f;border-color:#e3d7ea28}.cluster-card:hover,.cluster-card:focus-visible{background:#362733;border-color:#f17c9399}.cluster-card-body{min-width:0;display:grid;gap:7px}.cluster-card strong{font-size:14px;line-height:1.35;overflow-wrap:anywhere}.cluster-card-meta{display:flex;gap:4px 6px;flex-wrap:wrap}.cluster-tag{padding:2px 7px;border-radius:6px;font-size:11px;line-height:1.35;color:#c5bdcd;background:#bfb2cc15;max-width:100%;overflow-wrap:anywhere}.cluster-type{background:#8062833b;color:#f0dcef}.cluster-tag.is-found{color:#addec7;background:#3a966937}.cluster-arrow{color:#e6bfcc;font-size:23px;line-height:1}
+
+#objectDialog{width:min(1110px,calc(100% - 28px));max-width:none;max-height:calc(100dvh - 28px);padding:0;overflow:auto;overscroll-behavior:contain;border:1px solid #f1d7ec44;border-radius:16px;color:#f5f1f6;background:#231f29;box-shadow:0 20px 75px #0009}#objectDialog::backdrop{background:#120e17aa}#objectDialog .card{margin:0;max-width:none}#objectDialog #objectClose{margin-bottom:8px}#objectError:empty{display:none}#objectError:not(:empty){padding:8px;color:#ffb1bc}#objectHeading{overflow-wrap:anywhere}
