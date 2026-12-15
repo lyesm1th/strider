@@ -145,14 +145,14 @@ def contact_rows(c,codes,phone_only=False):
 def business_directory_rows(parties,existing):
  # Reviewed official company pages, keyed by the exact legal identifier.
  # Do not replace a contact already maintained locally.
- out=[];seen={(r['company_id'],r['kind']) for r in existing}
+ out=[];seen={(r['company_id'],r['kind'],r['value']) for r in existing}
  for p in parties:
   if p.get('id') is None:continue
   item=BUSINESS_DIRECTORY.get(p.get('code'),{})
   url=item.get('source')
   if not url:continue
   for kind,value in [('phone',item.get('phone')),('email',item.get('email')),('website',url if not item.get('source_label') else None)]:
-   k=(p['id'],kind)
+   k=(p['id'],kind,value)
    if value and k not in seen:
     out.append({'company_id':p['id'],'kind':kind,'value':value,'url':url,'checked':item['checked'],'state':item.get('source_label','Офіційний сайт компанії')})
     seen.add(k)
@@ -882,8 +882,10 @@ class Handler(BaseHTTPRequestHandler):
     if post:
      self.body()
      if o['archived']:raise ValueError('Картка в архіві. Спочатку поверніть її в роботу.')
-    from edessb_details import object_contact_lookup
+    from edessb_details import object_contact_lookup,company_job_summary
     result=object_contact_lookup(c,members,request=post)
+    parties=object_parties(c,members)
+    result.update(company_job_summary(c,{x['id'] for x in parties if x['id']},request=post))
     result['municipal']=municipal_contact_candidates(c,o,members)
     result['bitrix']=u['role']=='admin' and crm_env()['mode'] in ('test','live')
     return self.send(202 if post else 200,result)
@@ -962,17 +964,21 @@ class Handler(BaseHTTPRequestHandler):
      if not c.execute('SELECT 1 FROM companies WHERE id=?',(cid,)).fetchone():raise LookupError('Компанія не знайдена')
      if state=='Підтверджено' and (not legal or urlparse(url).scheme!='https' or not urlparse(url).hostname):raise ValueError('Для підтвердження потрібна юридична назва та HTTPS-джерело')
      c.execute('INSERT INTO company_checks(company_id,actor,legal_name,url,checked,state) VALUES(?,?,?,?,?,?)',(cid,u['id'],legal,url,now(),state))
-     for kind in ('website','phone','email'):
+     for kind in ('website','phone','email','owner_phone'):
       value=str(b.get(kind,'')).strip()
       if value:
        if not urlparse(url).scheme in ('http','https'):raise ValueError('Контакт потребує джерела')
-       if kind=='phone':
+       if kind=='owner_phone' and (state!='Підтверджено' or b.get('public_owner_evidence') is not True):
+        raise ValueError('Підтвердіть, що джерело прямо публікує робочий номер власника')
+       if kind in ('phone','owner_phone'):
         from edessb_details import _business_phones
         phones=_business_phones(value)
         if len(phones)!=1:raise ValueError('Вкажіть один коректний український робочий номер')
         value=phones[0]
        if kind=='email' and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',value):raise ValueError('Некоректний email')
-       if kind=='website' and urlparse(value).scheme not in ('http','https'):raise ValueError('Некоректний сайт')
+       if kind=='website':
+        from edessb_details import _site
+        if not _site(value):raise ValueError('Вкажіть коректну HTTPS-адресу сайту компанії')
        c.execute('INSERT INTO contacts(company_id,kind,value,url,checked,state) VALUES(?,?,?,?,?,?) ON CONFLICT(company_id,kind,value) DO UPDATE SET url=excluded.url,checked=excluded.checked,state=excluded.state',(cid,kind,value[:300],url[:1000],now(),state))
      c.execute("INSERT INTO contact_jobs(company_id,requested,status,checked) VALUES(?,?,'reviewed',?) ON CONFLICT(company_id) DO UPDATE SET status='reviewed',checked=excluded.checked",(cid,now(),now()));c.commit();return self.send(200,{'ok':True})
     if path=='/api/admin/dictionary' and post:

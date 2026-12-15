@@ -99,7 +99,7 @@ def extract(number,markup,participants):
             # cells are never used as company contact sources.
             phone_cell=row[org_contact] if org_contact is not None and len(row)>org_contact else ''
             phones=_business_phones(phone_cell)
-            rows.append({'name':name,'code':code,'role':role,'phones':phones,'emails':[],
+            rows.append({'name':name,'code':code,'role':role,'phones':phones,'emails':_emails(phone_cell),
                          'proof':'exact_document_role' if m or code_field is not None else 'matched_archive_name'})
     return {'companies':rows,'people':[]}
 
@@ -251,7 +251,7 @@ def store_permit_result(c,doc,result,parties,stamp):
     current=c.execute('SELECT current_hash FROM documents WHERE id=?',(doc['id'],)).fetchone()
     if not current or current[0]!=doc['current_hash']:return 0
     known={(p['code'],p['role']) for p in parties}
-    allowed=[];phones=set()
+    allowed=[];phones=set();emails=set();targeted=c.execute("SELECT 1 FROM object_contact_requests WHERE number=(SELECT number FROM documents WHERE id=?)",(doc['id'],)).fetchone()
     for p in result['companies']:
         code=p.get('code') or '';role=p.get('role');name=str(p.get('name') or '').strip()
         if not CODE.fullmatch(code) or code=='00000000' or role not in ROLES:continue
@@ -261,10 +261,18 @@ def store_permit_result(c,doc,result,parties,stamp):
         if not co:continue
         allowed.append({'code':code,'role':role,'name':name or co['name'],'phones':[],'emails':[]})
         phones.update((co['id'],v) for v in p.get('phones',()) if isinstance(v,str) and PHONE.fullmatch(v))
+        emails.update((co['id'],v) for v in p.get('emails',()) if isinstance(v,str) and v in _emails(v))
+        if targeted:
+            company_job_schema(c)
+            c.execute("INSERT OR IGNORE INTO public_company_jobs VALUES(?,'queued',?,0)",(co['id'],stamp))
+
     for company_id,phone in sorted(phones):
         c.execute("""INSERT OR IGNORE INTO contacts(company_id,kind,value,url,checked,state)
                    VALUES(?,'phone',?,?,?,'Публічний контакт з картки ЄДЕССБ')""",
                   (company_id,phone,result['url'],stamp))
+    for company_id,email in sorted(emails):
+        c.execute("""INSERT OR IGNORE INTO contacts(company_id,kind,value,url,checked,state)
+                   VALUES(?,'email',?,?,?,'ЄДЕССБ · дані документа')""",(company_id,email,result['url'],stamp))
     c.execute('INSERT OR REPLACE INTO public_permit_cards VALUES(?,?,?)',(doc['id'],stamp,
               json.dumps({'companies':allowed,'url':result['url'],'_hash':doc['current_hash'],'_format':2},ensure_ascii=False)))
     return len(phones)
@@ -347,6 +355,164 @@ def open_public(url,hosts,limit=2*1024**2,reader=None):
         data=f.read(limit+1)
     if len(data)>limit:raise ValueError('Сторінка перевищує ліміт')
     return data.decode('utf-8-sig')
+
+ORG_ROOT=BASE+'organizations/org_type=14/filter=598_'
+ORG_DETAIL=re.compile(r'/organizations_detail/[0-9]+')
+CITY_CSV='https://opendata.city-adm.lviv.ua/dataset/492b6bd2-da62-41a3-9e2b-1c5dd4225775/resource/5c1c4bc6-911f-44be-9c42-c8dac6737430/download/organizations.csv'
+CITY_SOURCE='https://data.gov.ua/dataset/structura-lmr/resource/5c1c4bc6-911f-44be-9c42-c8dac6737430'
+_CITY_CACHE=None
+_MAIL=re.compile(r'[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}',re.I)
+_SHARED_MAIL=re.compile(r'(?:office|info|contact|sales|zakupivli|admin|support|reception|secretary|service|post|press|export|marketing|tender|procurement|mail)(?:[._-][a-z0-9]+)?$',re.I)
+
+def _emails(raw,verified_org=False):
+    return sorted({m.lower() for m in _MAIL.findall(raw) if verified_org or _SHARED_MAIL.fullmatch(m.split('@',1)[0])})
+
+def _site(value):
+    try:p=urlsplit(value)
+    except ValueError:return None
+    return value if (p.scheme=='https' and p.hostname and '.' in p.hostname and not p.username
+                     and not p.password and not p.fragment and len(value)<=600) else None
+
+class OrganizationProfile(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.main=False;self.part=None;self.divs=0;self.field=[];self.label='';self.values={}
+    def handle_starttag(self,tag,attrs):
+        classes=dict(attrs).get('class','').split()
+        if tag=='h3':self.main=dict(attrs).get('id')=='description_info'
+        if tag!='div' or not self.main:return
+        if self.part:
+            self.divs+=1
+        elif 'object-info_left' in classes or 'object-info_right' in classes:
+            self.part='label' if 'object-info_left' in classes else 'value'
+            self.divs=1;self.field=[]
+    def handle_data(self,s):
+        if self.part:self.field.append(s)
+    def handle_endtag(self,tag):
+        if tag!='div' or not self.part:return
+        self.divs-=1
+        if self.divs:return
+        value=text(' '.join(self.field))
+        if self.part=='label':self.label=value
+        elif self.label:
+            self.values.setdefault(self.label,set()).add(value)
+            self.label=''
+        self.part=None
+
+class OrganizationLinks(HTMLParser):
+    def __init__(self):
+        super().__init__();self.urls=set()
+    def handle_starttag(self,tag,attrs):
+        a=dict(attrs)
+        if tag!='a' or 'opendata__link' not in a.get('class','').split():return
+        url=urljoin(BASE,a.get('href',''));p=urlsplit(url)
+        if p.scheme=='https' and p.netloc=='e-construction.gov.ua' and ORG_DETAIL.fullmatch(p.path) and p.query=='org_type=14' and not p.fragment:
+            self.urls.add(url)
+
+def parse_company_profile(code,html,url):
+    p=OrganizationProfile();p.feed(html)
+    if p.values.get('Код ЄДРПОУ')!={code} or p.values.get('Правовий статус')!={'Юридична особа'}:
+        raise ValueError('Код або статус юрособи не підтверджено')
+    def field(label):
+        values=p.values.get(label,set())
+        return next(iter(values)) if len(values)==1 else ''
+    channels=[('phone',v) for v in _business_phones(field('Телефон'))]
+    channels.extend(('email',v) for v in _emails(field('Електронна пошта')))
+    site=next((v for k in ('Веб-сайт','Офіційний веб-сайт','Сайт') if (v:=_site(field(k)))),None)
+    if site:channels.append(('website',site))
+    return [(k,v,url,'ЄДЕССБ · профіль юрособи') for k,v in channels]
+
+def registry_company_contacts(code,loader=None):
+    if not CODE.fullmatch(code) or code=='00000000':raise ValueError('Невірний код компанії')
+    load=loader or (lambda url:open_public(url,{'e-construction.gov.ua'}))
+    items=OrganizationLinks();items.feed(load(ORG_ROOT+code))
+    if len(items.urls)!=1:return []
+    url=next(iter(items.urls))
+    return parse_company_profile(code,load(url),url)
+
+def parse_city_companies(raw):
+    from csv import DictReader
+    from io import StringIO
+    rows=DictReader(StringIO(raw.lstrip('\ufeff')))
+    required={'id','homepage','contactPointName','contactPointEmail','contactPointTelephone'}
+    if not required.issubset(rows.fieldnames or ()):raise ValueError('Міський довідник змінив формат')
+    result={}
+    for r in rows:
+        code=(r['id'] or '').strip()
+        if not CODE.fullmatch(code):continue
+        point=(r['contactPointName'] or '').casefold()
+        # Organizational posts only, not named contacts/individuals.
+        shared=bool(re.fullmatch(r'(?:приймальня(?:\s+(?:керівника|директора))?|канцелярія|рецепція|офіс|гаряча лінія|довідкова|адміністрація)',point.strip()))
+        contacts=[('phone',v) for v in _business_phones(r['contactPointTelephone'] or '')] if shared else []
+        contacts.extend(('email',v) for v in _emails(r['contactPointEmail'] or '',verified_org=shared))
+        site=_site((r['homepage'] or '').strip())
+        if site:contacts.append(('website',site))
+        if code in result:result[code]=[] # ambiguous duplicate
+        else:result[code]=[(k,v,CITY_SOURCE,'Довідник Львівської міської ради') for k,v in contacts]
+    return result
+
+def city_company_contacts(code):
+    import time
+    global _CITY_CACHE
+    if _CITY_CACHE is None or time.monotonic()>=_CITY_CACHE[0]:
+        raw=open_public(CITY_CSV,{'opendata.city-adm.lviv.ua'},limit=1024**2)
+        _CITY_CACHE=(time.monotonic()+86400,parse_city_companies(raw))
+    return _CITY_CACHE[1].get(code,[])
+
+def company_job_summary(c,ids,request=False):
+    company_job_schema(c)
+    ids=sorted(set(ids))
+    if not ids:return {'companies_pending':0,'companies_checked':0}
+    slots=','.join('?' for _ in ids)
+    stamp=now()
+    if request:
+        with c:
+            count=c.execute("SELECT count(*) FROM public_company_jobs WHERE state IN ('queued','running')").fetchone()[0]
+            for cid in ids[:max(0,min(40,100-count))]:
+                c.execute("""INSERT INTO public_company_jobs VALUES(?,'queued',?,0)
+                   ON CONFLICT(company_id) DO UPDATE SET state='queued',due=excluded.due,attempts=0
+                   WHERE public_company_jobs.state IN ('done','error') AND public_company_jobs.due<=?""",(cid,stamp,stamp))
+    p,n=c.execute(f"""SELECT count(*) FILTER(WHERE state IN ('queued','running')),
+       count(*) FILTER(WHERE state='done') FROM public_company_jobs WHERE company_id IN ({slots})""",ids).fetchone()
+    return {'companies_pending':p,'companies_checked':n}
+
+def company_job_schema(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS public_company_jobs(
+        company_id INTEGER PRIMARY KEY REFERENCES companies(id),
+        state TEXT NOT NULL,due TEXT NOT NULL,attempts INTEGER NOT NULL)""")
+    c.execute('CREATE INDEX IF NOT EXISTS idx_public_company_due ON public_company_jobs(state,due)')
+
+def public_company_tick(c,registry=None,city=None):
+    from core import norm
+    _init(c);company_job_schema(c)
+    stamp=now()
+    with c:
+        c.execute("UPDATE public_company_jobs SET state='queued' WHERE state='running' AND due<=?",(stamp,))
+        if c.execute('SELECT 1 FROM regional_lookup_clock WHERE due>?',(stamp,)).fetchone():return False
+        job=c.execute("""SELECT j.*,co.code,co.name FROM public_company_jobs j JOIN companies co ON co.id=j.company_id
+                WHERE j.state='queued' AND j.due<=? ORDER BY j.due,j.company_id LIMIT 1""",(stamp,)).fetchone()
+        if not job:return False
+        c.execute("UPDATE public_company_jobs SET state='running',due=?,attempts=attempts+1 WHERE company_id=?",
+                  (_after(stamp,120),job['company_id']))
+    rows=[];blocked=False;failed=False
+    try:rows.extend((registry or registry_company_contacts)(job['code']))
+    except (OSError,ValueError) as exc:
+        blocked=isinstance(exc,HTTPError) and exc.code in (403,429)
+        failed=True
+    if 'львів' in norm(job['name']) and ('комунальн' in norm(job['name']) or norm(job['name']).startswith('лкп ')):
+        try:rows.extend((city or city_company_contacts)(job['code']))
+        except (OSError,ValueError):pass
+    stamp=now()
+    with c:
+        for kind,value,url,source in rows:
+            c.execute("""INSERT OR IGNORE INTO contacts(company_id,kind,value,url,checked,state)
+                       VALUES(?,?,?,?,?,?)""",(job['company_id'],kind,value,url,stamp,source))
+        _pause(c,_after(stamp,3600 if blocked else MIN_SECONDS))
+        delay=3600 if blocked or failed and not rows else 7*86400
+        c.execute('UPDATE public_company_jobs SET state=?,due=? WHERE company_id=?',
+                  ('error' if failed and not rows else 'done',_after(stamp,delay),job['company_id']))
+    return True
+
 
 class LiveList(HTMLParser):
     def __init__(self):

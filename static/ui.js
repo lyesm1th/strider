@@ -786,7 +786,8 @@ function bindObjectContactSearch(host,o){
   else if(result.failed)msg=`Перевірено ${result.checked} із ${result.total}. Частину карток портал не відкрив.`;
   else if(result.unsearched)msg='Можна перевірити документи цього об’єкта, не запускаючи пошук по області.';
   else msg=`Перевірено документів: ${result.checked}. Доступні контакти показано нижче.`;
-  status.textContent=msg;btn.disabled=!!result.pending||!result.total||!!o.archived;
+  if(result.companies_pending)msg+=` Компаній у черзі: ${result.companies_pending}.`;
+  status.textContent=msg;btn.disabled=!!(result.pending||result.companies_pending)||(!result.total&&!o.companies.some(x=>x.id))||!!o.archived;
   if(result.bitrix)host.querySelectorAll('[data-company-crm]').forEach(x=>x.hidden=false);
   municipal.innerHTML=result.municipal?.length?'<h3>Знайдені місцеві матеріали</h3>'+result.municipal.map(x=>
    `<div class="note">${E(x.source==='ovd'?'Оцінка впливу на довкілля':'Містобудівні умови')}${x.number?' · '+E(x.number):''}${x.name?`<div>${E(x.role)}: ${E(x.name)}${x.code?' · ЄДРПОУ '+E(x.code):''}</div>`:''}<a href="${E(safeURL(x.url))}" target="_blank" rel="noopener noreferrer">Відкрити джерело</a></div>`).join(''):'';
@@ -797,7 +798,8 @@ function bindObjectContactSearch(host,o){
    const result=await (start?api(path,{}):api(path));
    if(stop()||id!==generation)return;
    render(result);
-   if(lastChecked!=null&&lastChecked!==result.checked){
+   const signature=[result.checked,result.companies_checked,result.companies_pending].join(':');
+   if(lastChecked!=null&&lastChecked!==signature){
     const fresh=await api('object/'+o.id);
     if(stop()||id!==generation)return;
     if(JSON.stringify([fresh.companies,fresh.contacts])!==JSON.stringify([o.companies,o.contacts])){
@@ -805,8 +807,8 @@ function bindObjectContactSearch(host,o){
      if(objectDialog().dataset.unsaved!=='1'){detail=fresh;renderDetail();return}
     }
    }
-   lastChecked=result.checked;
-   if(result.pending&&++polled<=120)setTimeout(()=>check(id),result.waiting_for_portal?15000:4000);
+   lastChecked=signature;
+   if((result.pending||result.companies_pending)&&++polled<=120)setTimeout(()=>check(id),result.waiting_for_portal?15000:4000);
   }catch(e){if(!stop()&&id===generation){status.textContent=e.message;btn.disabled=false}}
  }
  btn.onclick=()=>{btn.disabled=true;status.textContent='Ставимо документи в чергу…';polled=0;check(++generation,true)};
@@ -830,20 +832,24 @@ function bindObjectContactSearch(host,o){
  });
 }
 function renderContacts(host,o){
- const labels={phone:'Телефон',email:'Пошта',website:'Сайт'};
- const cards=o.companies.map((party,i)=>{
-  const evidence=safeURL(party.role_url);
-  const channel=o.contacts.filter(x=>party.id!=null&&x.company_id===party.id);
+ const labels={phone:'Телефон компанії',owner_phone:'Публічний робочий номер власника',email:'Робоча пошта',website:'Сайт компанії'};
+ const order=['phone','owner_phone','email','website'], parties=new Map();
+ o.companies.forEach((party,i)=>{
+  const key=party.id||'candidate'+i,prior=parties.get(key);
+  if(prior)prior.roles.push(party);else parties.set(key,{party,i,roles:[party]});
+ });
+ const cards=[...parties.values()].map(({party,i,roles})=>{
+  const channel=o.contacts.filter(x=>party.id!=null&&x.company_id===party.id).sort((a,b)=>order.indexOf(a.kind)-order.indexOf(b.kind));
+  const roleBadges=roles.map(x=>{const url=safeURL(x.role_url);return `<span class="contact-role">${E(x.role)}${url?` · <a href="${E(url)}" target="_blank" rel="noopener noreferrer">ЄДЕССБ ${E(x.document_number||'')}</a>`:''}</span>`}).join(' ');
   return `<article class="note"><strong>${E(party.name||'Назва не вказана')}</strong>
-    <div>${E(party.role)} · ЄДРПОУ ${E(party.code||'не підтверджено')}
-    ${evidence?` · <a href="${E(evidence)}" target="_blank" rel="noopener noreferrer">ЄДЕССБ ${E(party.document_number||'')}</a>`:''}</div>
-    ${channel.map(x=>`<div>${E(labels[x.kind]||x.kind)}: ${x.kind==='website'&&safeURL(x.value)?`<a href="${E(x.value)}" target="_blank" rel="noopener noreferrer">Відкрити</a>`:E(x.value)} · <small>${E(x.state||'')} ${safeURL(x.url)?`<a href="${E(x.url)}" target="_blank" rel="noopener noreferrer">Джерело</a>`:''}</small>
+    <div class="contact-roles">${roleBadges} <small>ЄДРПОУ ${E(party.code||'не підтверджено')}</small></div>
+    ${channel.map(x=>`<div>${E(labels[x.kind]||x.kind)}: ${x.kind==='website'&&safeURL(x.value)?`<a href="${E(x.value)}" target="_blank" rel="noopener noreferrer">${E(new URL(x.value,location.href).hostname)}</a>`:E(x.value)} · <small>${E(x.state||'')} ${safeURL(x.url)?`<a href="${E(x.url)}" target="_blank" rel="noopener noreferrer">Джерело</a>`:''}</small>
       ${x.kind==='website'?'':`<button data-copy="${E(x.value)}" type="button">Копіювати</button>`}</div>`).join('')||'<p class="muted">Публічний телефон і пошту не підтверджено.</p>'}
-    ${party.code?`<div class="contact-links"><a href="https://opendatabot.ua/c/${encodeURIComponent(party.code)}" target="_blank" rel="noopener noreferrer">Звірити ЄДРПОУ ↗</a>
+    ${party.code?`<div class="contact-links"><a href="https://youcontrol.com.ua/catalog/company_details/${encodeURIComponent(party.code)}/" target="_blank" rel="noopener noreferrer">Досьє YouControl ↗</a>
       <a href="${E(webContactSearch('"'+party.code+'" '+(party.name||'').slice(0,100)+' офіційний сайт контакти'))}" target="_blank" rel="noopener noreferrer">Знайти сайт і контакти ↗</a>
       ${me.role==='admin'&&!me.demo?`<div><button data-company-crm="${E(party.code)}" type="button" hidden>Звірити в Bitrix</button><div data-crm-result role="status"></div></div>`:''}</div>`:''}
     ${party.id&&me.role==='admin'&&!me.demo?`<details class="admin-tools"><summary>Додати перевірений робочий контакт</summary>
-     <form data-verify-company="${i}"><label>Телефон<input name="phone" type="tel" autocomplete="off"></label><label>Публічна пошта<input name="email" type="email" autocomplete="off"></label><label>Джерело (HTTPS)<input name="url" type="url" required></label><button type="submit">Зберегти контакт</button></form></details>`:''}
+     <form data-verify-company="${i}"><div class="grid"><label>Робочий телефон компанії<input name="phone" type="tel" autocomplete="off"></label><label>Робоча пошта<input name="email" type="email" autocomplete="off"></label><label>Сайт компанії<input name="website" type="url" autocomplete="off"></label><label>Джерело (HTTPS)<input name="url" type="url" required></label></div><details><summary>Додати публічний робочий номер власника</summary><label>Робочий номер власника<input name="owner_phone" type="tel" autocomplete="off"></label><label><input name="public_owner_evidence" type="checkbox"> Джерело прямо вказує, що це номер власника для ділового зв’язку</label></details><button type="submit">Зберегти контакт</button></form></details>`:''}
    </article>`;
  }).join('');
  const address=(o.address||'').split(',').map(s=>s.trim()).filter(Boolean);
@@ -854,7 +860,8 @@ function renderContacts(host,o){
  host.querySelectorAll('[data-copy]').forEach(b=>b.onclick=()=>navigator.clipboard.writeText(b.dataset.copy));
  host.querySelectorAll('[data-verify-company]').forEach(form=>form.onsubmit=async ev=>{
   ev.preventDefault();const p=o.companies[Number(form.dataset.verifyCompany)],v=Object.fromEntries(new FormData(form));
-  if(!v.phone.trim()&&!v.email.trim())return showError(Error('Вкажіть робочий телефон або пошту.'));
+  if(!v.phone.trim()&&!v.email.trim()&&!v.website.trim()&&!v.owner_phone.trim())return showError(Error('Вкажіть хоча б один робочий контакт.'));
+  v.public_owner_evidence=v.public_owner_evidence==='on';
   const button=form.querySelector('button');button.disabled=true;
   try{
    await api('admin/contact-check',{company_id:p.id,legal_name:p.name,state:'Підтверджено',...v});

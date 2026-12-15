@@ -115,8 +115,8 @@ def init(c):
   c.execute('INSERT OR IGNORE INTO dictionaries VALUES(?,?)',('category',category))
  if 'kind' not in {r[1] for r in c.execute('PRAGMA table_info(registry_runs)')}:
   c.execute("ALTER TABLE registry_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'archive'")
- from edessb_details import fresh_schema,sweep_schema
- fresh_schema(c);sweep_schema(c)
+ from edessb_details import fresh_schema,sweep_schema,_init as regional_schema,company_job_schema
+ fresh_schema(c);sweep_schema(c);regional_schema(c);company_job_schema(c)
  c.execute('CREATE INDEX IF NOT EXISTS idx_project_anchor ON objects(project_key,(revision>0 OR project_pinned) DESC,id) WHERE project_key IS NOT NULL AND merged_into IS NULL')
  if c.execute('PRAGMA user_version').fetchone()[0]<7:
   candidates=c.execute("SELECT id FROM objects WHERE source='edessb' AND title GLOB '*:*:*:*' AND lat IS NOT NULL AND lon IS NOT NULL")

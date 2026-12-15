@@ -48,3 +48,5 @@ main{max-width:1800px;margin:0 auto;padding:22px clamp(14px,2.5vw,36px) 36px}h1{
 
 .contact-links{display:flex;align-items:baseline;flex-wrap:wrap;gap:.4rem 1rem;margin:.55rem 0}
 .contact-links [hidden]{display:none}
+.contact-roles{display:flex;flex-wrap:wrap;gap:.25rem .5rem;align-items:baseline;margin:.35rem 0 .55rem}
+.contact-role{border-radius:.5rem;padding:.15rem .45rem;background:var(--panel,#292833);font-size:.9em}

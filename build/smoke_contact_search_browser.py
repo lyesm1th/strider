@@ -47,6 +47,22 @@ with tempfile.TemporaryDirectory() as tmp:
             assert 'object_id' not in version.inner_text() and 'ЄДЕССБ · тип 2' not in version.inner_text()
             page.get_by_role('button',name='Компанії й контакти').click()
             expect(page.locator('#tabbody')).to_contain_text('+380322377204')
+            expect(page.get_by_role('link',name='Досьє YouControl ↗')).to_have_attribute('href','https://youcontrol.com.ua/catalog/company_details/35774634/')
+            page.get_by_text('Додати перевірений робочий контакт',exact=True).click()
+            page.locator('[name=phone]').fill('+380322000001')
+            page.locator('[name=email]').fill('office@example.com')
+            page.locator('[name=website]').fill('https://example.com/contact')
+            page.locator('[name=url]').fill('https://example.com/contact')
+            page.get_by_text('Додати публічний робочий номер власника',exact=True).click()
+            page.locator('[name=owner_phone]').fill('+380322000002')
+            page.get_by_role('button',name='Зберегти контакт').click()
+            expect(page.locator('#objectError')).to_contain_text('Підтвердіть')
+            page.locator('[name=public_owner_evidence]').check()
+            page.get_by_role('button',name='Зберегти контакт').click()
+            expect(page.locator('#tabbody')).to_contain_text('Телефон компанії: +380322000001')
+            expect(page.locator('#tabbody')).to_contain_text('Публічний робочий номер власника: +380322000002')
+            expect(page.locator('#tabbody')).to_contain_text('Робоча пошта: office@example.com')
+            expect(page.get_by_role('link',name='example.com',exact=True)).to_have_attribute('href','https://example.com/contact')
             expect(page.get_by_role('link',name='Знайти сайт і контакти ↗')).to_have_attribute('href',r'https://www.google.com/search?q=%2235774634%22+%D0%A2%D0%9E%D0%92+%D0%86%D0%BD%D1%82%D0%B5%D1%80%D0%B1%D1%83%D0%B4+%D0%BE%D1%84%D1%96%D1%86%D1%96%D0%B9%D0%BD%D0%B8%D0%B9+%D1%81%D0%B0%D0%B9%D1%82+%D0%BA%D0%BE%D0%BD%D1%82%D0%B0%D0%BA%D1%82%D0%B8')
             page.get_by_role('button',name='Звірити в Bitrix').click()
             expect(page.locator('[data-crm-result]')).to_contain_text('Компанію з таким ЄДРПОУ')
@@ -55,6 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
             expect(page.locator('[data-lookup] [role=status]')).to_contain_text('Ще в черзі: 1')
             with closing(connect(db)) as c:
                 assert c.execute('SELECT number FROM object_contact_requests').fetchone()[0]=='ЛВ051260709234'
+                assert c.execute("SELECT count(*) FROM public_company_jobs WHERE state='queued'").fetchone()[0]==1
             assert not errors,errors
             browser.close()
     finally:proc.terminate();proc.wait(timeout=10)
