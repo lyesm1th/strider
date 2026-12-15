@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
               (sweep,'Львівська',today(),'ЛВ012260101125','https://e-construction.gov.ua/document_detail/doc_id=124/optype=100','timeout','Реальний тестовий тайм-аут',now()))
     c.commit();c.close()
     base='http://127.0.0.1:8769'
-    proc=subprocess.Popen([sys.executable,'app.py','--port','8769'],env=os.environ|{'STRIDER_DB':str(db)},stdout=subprocess.DEVNULL)
+    proc=subprocess.Popen([sys.executable,'app.py','--port','8769'],env=os.environ|{'STRIDER_DB':str(db),'STRIDER_OFFLINE_MAP':'1'},stdout=subprocess.DEVNULL)
     try:
         for _ in range(50):
             try:urlopen(base+'/healthz',timeout=1).close();break

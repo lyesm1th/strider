@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as d:
   m.execute("INSERT INTO photos VALUES(?,1,'fixture','unique',2,'2026-12-14T00:00Z',?,?)",(photo_id,len(JPEG),JPEG));m.commit()
  with socket.socket() as s:s.bind(('127.0.0.1',0));port=s.getsockname()[1]
  base=f'http://127.0.0.1:{port}'
- proc=subprocess.Popen([sys.executable,'app.py','--port',str(port)],env=os.environ|{'STRIDER_DB':str(db),'STRIDER_CRM_TEST':'1'},stdout=subprocess.DEVNULL)
+ proc=subprocess.Popen([sys.executable,'app.py','--port',str(port)],env=os.environ|{'STRIDER_DB':str(db),'STRIDER_OFFLINE_MAP':'1','STRIDER_CRM_TEST':'1'},stdout=subprocess.DEVNULL)
  try:
   for _ in range(40):
    try:urlopen(base+'/healthz',timeout=1).close();break

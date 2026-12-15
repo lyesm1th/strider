@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as tmp:
     c.execute("INSERT INTO users(name,password,role) VALUES(?,?,'admin')",('tester',password('Test-password-123')))
     c.commit();c.close()
     base='http://127.0.0.1:8769'
-    proc=subprocess.Popen([sys.executable,'app.py','--port','8769'],env=os.environ|{'STRIDER_DB':str(db)},stdout=subprocess.DEVNULL)
+    proc=subprocess.Popen([sys.executable,'app.py','--port','8769'],env=os.environ|{'STRIDER_DB':str(db),'STRIDER_OFFLINE_MAP':'1'},stdout=subprocess.DEVNULL)
     try:
         for _ in range(50):
             try:urlopen(base+'/healthz',timeout=1).close();break

@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory() as d:
   with sync_playwright() as p:
    browser=p.chromium.launch(executable_path=os.environ.get('CHROMIUM','/usr/bin/chromium'),headless=True,args=['--no-sandbox'])
    context=browser.new_context(ignore_https_errors=True)
+   context.add_init_script("localStorage.setItem('strider.basemap','offline')")
    page=context.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
    page.goto(f'https://{server.host}/')
    page.locator('[name=name]').fill('tester')

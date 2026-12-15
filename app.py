@@ -614,7 +614,7 @@ def crm_mark(c,u,oid,slot,lead):
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
  def send(self,status,data,kind='application/json; charset=utf-8',headers=None):
-  raw=data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode() if kind.startswith('application/json') else data.encode();self.send_response(status);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+  raw=data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode() if kind.startswith('application/json') else data.encode();self.send_response(status);self.send_header('Content-Type',kind);self.send_header('Content-Length',str(len(raw)));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Referrer-Policy','no-referrer');self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self'; frame-ancestors 'none'")
   for k,v in (headers or {}).items():self.send_header(k,v)
   self.end_headers();self.wfile.write(raw)
  def body(self):
@@ -632,7 +632,7 @@ class Handler(BaseHTTPRequestHandler):
   c=connect();p=urlparse(self.path);path=p.path;qs=parse_qs(p.query)
   try:
    if not post and path=='/healthz':return self.send(200,{'status':'ok','instance':os.environ.get('STRIDER_INSTANCE','standalone')})
-   static={'/':('index.html','text/html; charset=utf-8'),'/ui.js':('ui.js','application/javascript; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8'),'/land.json':('land.json','application/json; charset=utf-8'),'/company-logo.webp':('company-logo.webp','image/webp'),'/strider-icon.png':('strider-icon.png','image/png'),'/strider-wordmark.png':('strider-wordmark.png','image/png'),'/strider-icon.svg':('strider-icon.svg','image/svg+xml')}
+   static={'/':('index.html','text/html; charset=utf-8'),'/ui.js':('ui.js','application/javascript; charset=utf-8'),'/leaflet.js':('leaflet.js','application/javascript; charset=utf-8'),'/leaflet.css':('leaflet.css','text/css; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8'),'/land.json':('land.json','application/json; charset=utf-8'),'/company-logo.webp':('company-logo.webp','image/webp'),'/strider-icon.png':('strider-icon.png','image/png'),'/strider-wordmark.png':('strider-wordmark.png','image/png'),'/strider-icon.svg':('strider-icon.svg','image/svg+xml')}
    if not post and path in static:
     f,mime=static[path];return self.send(200,(ROOT/'static'/f).read_bytes(),mime)
    if post and self.headers.get('Content-Type','').split(';')[0]!='application/json':raise ValueError('Потрібен JSON')
@@ -670,7 +670,7 @@ class Handler(BaseHTTPRequestHandler):
                      ORDER BY a.due,a.id LIMIT 101""",(u['id'],)).fetchall()
     return self.send(200,{'today':today(),'items':[dict(x) for x in rows[:100]],'more':len(rows)>100})
    if path=='/api/team-scope' and not post:return self.send(200,{'regions':team_snapshot(c)['regions']})
-   if path=='/api/me':return self.send(200,dict(u)|{'demo':os.environ.get('STRIDER_DEMO')=='1','today':today(),'team':team,'workspace':c.execute('SELECT uuid FROM team_identity WHERE id=1').fetchone()[0]})
+   if path=='/api/me':return self.send(200,dict(u)|{'demo':os.environ.get('STRIDER_DEMO')=='1','offline_map':os.environ.get('STRIDER_OFFLINE_MAP')=='1','today':today(),'team':team,'workspace':c.execute('SELECT uuid FROM team_identity WHERE id=1').fetchone()[0]})
    if path in ('/api/sweep-issues','/api/sweep-issues.csv'):
     from edessb_details import sweep_issue_list,sweep_issue_action
     if os.environ.get('STRIDER_DEMO')=='1':

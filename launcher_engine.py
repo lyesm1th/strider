@@ -192,6 +192,7 @@ def validate_release(path):
         required=['assets/launcher-bg.png','assets/company-logo.png','assets/strider-wordmark.png','assets/strider-icon.png','assets/strider.ico','static/company-logo.webp','static/strider-wordmark.png','static/strider-icon.png','static/strider-icon.svg','static/style.css','static/ui.js']
         required += ['assets/glass-'+kind+'-'+state+'.png' for kind in ('hero','action','small','footer') for state in ('normal','hover','disabled')]
         required += ['assets/glass-panel-normal.png','assets/glass-toolbar-normal.png']
+        if version>=(0,3,20):required += ['static/leaflet.js','static/leaflet.css','static/leaflet-license.txt']
         for name in required:
             if not (path/name).is_file():raise ValueError('У релізі відсутній ресурс інтерфейсу '+name)
     for f in path.glob('*.py'): compile(f.read_bytes(),str(f),'exec')

@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as td:
     with socket.socket() as s:
         s.bind(('127.0.0.1',0));port=s.getsockname()[1]
     url=f'http://127.0.0.1:{port}'
-    proc=subprocess.Popen([sys.executable,'app.py','--port',str(port)],cwd=ROOT,env=os.environ|{'STRIDER_DB':str(db)},stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    proc=subprocess.Popen([sys.executable,'app.py','--port',str(port)],cwd=ROOT,env=os.environ|{'STRIDER_DB':str(db),'STRIDER_OFFLINE_MAP':'1'},stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try:
         for _ in range(30):
             try:urllib.request.urlopen(url+'/healthz',timeout=2).close();break
