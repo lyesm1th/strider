@@ -124,6 +124,27 @@ def make_report(c, jid, sha, period, coverage,*,sweep=None,regions=None,area_res
  finally:
   tmp.unlink(missing_ok=True)
 
+def queue_initial_archive(c,enabled):
+ # One automatic attempt per profile; do not repeatedly download after failure.
+ if not enabled or c.execute("SELECT 1 FROM registry_runs WHERE kind='archive' LIMIT 1").fetchone():return
+ c.execute('BEGIN IMMEDIATE')
+ c.execute("""INSERT INTO registry_runs(regions,state,requested,updated,auto)
+              SELECT '[]','queued',?,?,2
+              WHERE NOT EXISTS(SELECT 1 FROM registry_runs WHERE kind='archive')
+                AND NOT EXISTS(SELECT 1 FROM registry_snapshots WHERE scope='[]')""",(now(),now()))
+ c.commit()
+
+def registry_iteration(c,cfg):
+ try:queue_initial_archive(c,cfg.get('enabled',True) and bool(os.environ.get('STRIDER_ROOT'))
+                           and cfg.get('initial_archive',True))
+ except sqlite3.Error:c.rollback()
+ # Explicit archive imports are independent of availability of the HTML portal.
+ # Give the initial archive a turn before a nationwide sweep can monopolize the worker.
+ try:registry_tick(c,False)
+ except (RuntimeError,sqlite3.Error):c.rollback()
+ try:return live_schedule(c,cfg.get('enabled',True))
+ except (RuntimeError,sqlite3.Error):c.rollback();return False
+
 def registry_tick(c,auto,*,history=True):
  from edessb import HISTORY,archive,process
  with lock('registry:edessb'):
@@ -148,7 +169,7 @@ def registry_tick(c,auto,*,history=True):
     write('done',{'cached':True,'archive_period':json.loads(prev_report['period']),'report':dict(prev_report)});return
    cache=DB.parent.parent/'cache' if DB.parent.name=='database' else DB.parent/'cache'
    coverage=[]
-   if scope=='[]' and history:
+   if scope=='[]' and history and job['auto']!=2:
     for entry in HISTORY:
      scope_key='history:'+str(entry[0])
      archived=c.execute('SELECT checksum FROM registry_snapshots WHERE scope=?',(scope_key,)).fetchone()
@@ -222,12 +243,9 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--config',default='sources.json');p.add_argument('--once',action='store_true');p.add_argument('--no-backup',action='store_true');p.add_argument('--backup-dir',default='backups');p.add_argument('--retention',type=int,default=30);a=p.parse_args();c=connect();init(c)
  while True:
   conf=json.loads(Path(a.config).read_text(encoding='utf-8')) if Path(a.config).exists() else {}
-  try:busy=live_schedule(c,conf.get("edessb_registry",{}).get("enabled",True))
-  except (RuntimeError,sqlite3.Error):c.rollback();busy=False
+  busy=registry_iteration(c,conf.get('edessb_registry',{}))
   # Archive import remains an explicit historical action, not a live update.
   if not busy:
-   try:registry_tick(c,False)
-   except RuntimeError:pass
    from edessb_details import fresh_tick,regional_tick
    try:
     with lock('registry:public-pages'):

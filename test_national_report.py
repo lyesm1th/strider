@@ -72,3 +72,26 @@ class NationalReportTest(unittest.TestCase):
                 self.assertEqual(national_status(c)['last']['count'],0)
                 self.assertEqual(run.call_count,2) # identical checksum skipped
                 self.assertEqual(c.execute('SELECT count(*) FROM national_report_objects').fetchone()[0],2)
+
+
+    def test_installed_empty_profile_gets_current_archive_even_when_live_portal_is_held(self):
+        from edessb_details import sweep_request,sweep_schema,sweep_status
+        from worker import registry_iteration
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            db=root/'test.sqlite3'
+            c=connect(db)
+            self.addCleanup(c.close)
+            init(c)
+            sweep_schema(c)
+            sweep_request(c,['Львівська'])
+            c.execute("UPDATE live_portal_hold SET kind='access',label='HTTP 403' WHERE id=1")
+            c.commit()
+            with patch.dict('os.environ',{'STRIDER_ROOT':str(root)}), patch('worker.DB',db), patch('worker.reports_dir',return_value=root/'reports'), patch('edessb.archive',return_value=(db,'archive-2026',{'from':'2026-01-01','to':'2026-11-01'})) as arc, patch('edessb.process',return_value={'matched':1}):
+                registry_iteration(c,{})
+                registry_iteration(c,{})
+            arc.assert_called_once_with(root/'cache')
+            job=c.execute("SELECT state,auto FROM registry_runs WHERE kind='archive'").fetchone()
+            self.assertEqual(tuple(job),('done',2))
+            self.assertEqual(sweep_status(c)['job']['state'],'queued')
+            self.assertEqual(sweep_status(c)['portal_hold']['label'],'HTTP 403')

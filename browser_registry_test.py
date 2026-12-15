@@ -45,6 +45,11 @@ with tempfile.TemporaryDirectory() as tmp:
             page.locator('#freshobjects').click()
             expect(page.locator('#registry')).to_be_visible()
             assert 'feed=portal' in page.url
+            page.locator('#registry').click()
+            page.locator('#currentarchive').click()
+            expect(page.locator('#nationalstatus')).to_contain_text('Запит у черзі')
+            expect(page.locator('#sweepstatus')).to_contain_text('очікує завершення імпорту архіву')
+            assert page.request.get(base+'/api/national').json()['job']['auto']==2
             assert not errors,errors
             print('PASS: real app sends selected oblasts to live sweep, not archive, and exposes progress')
     finally:

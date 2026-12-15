@@ -679,11 +679,13 @@ class Handler(BaseHTTPRequestHandler):
     state=national_status(c)
     if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})
     if post:
-     self.body()
+     b=self.body()
+     current_only=b.get('current_only',False)
+     if not isinstance(current_only,bool):raise ValueError('Невідомий режим архіву')
      c.execute('BEGIN IMMEDIATE')
      pending=c.execute("SELECT id FROM registry_runs WHERE kind='archive' AND regions='[]' AND state IN ('queued','running') ORDER BY id DESC LIMIT 1").fetchone()
      if not pending:
-      c.execute("INSERT INTO registry_runs(regions,state,requested,updated) VALUES('[]','queued',?,?)",(now(),now()))
+      c.execute("INSERT INTO registry_runs(regions,state,requested,updated,auto) VALUES('[]','queued',?,?,?)",(now(),now(),2 if current_only else 0))
      c.commit()
     job=c.execute("SELECT * FROM registry_runs WHERE kind='archive' AND regions='[]' ORDER BY id DESC LIMIT 1").fetchone()
     state['job']=dict(job)|{'stats':json.loads(job['stats'] or '{}')} if job else None

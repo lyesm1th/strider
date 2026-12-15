@@ -95,3 +95,21 @@ class SweepTest(unittest.TestCase):
             live_schedule(self.c,True)
         self.assertTrue(sweep_status(self.c)['job']['full'])
         self.assertEqual(self.c.execute('SELECT count(*) FROM registry_runs').fetchone()[0],0)
+
+
+    def test_summary_only_permit_is_deferred_and_not_created(self):
+        from edessb_details import _card_probe
+        def field(a,b):
+            return f'<div class="object-info-item"><div class="object-info_left">{a}</div><div class="object-info_right">{b}</div></div>'
+        html=''.join(field(a,b) for a,b in [('Тип документу','Дозвільний документ'),('Реєстраційний номер в ЄДЕССБ',num(1)),('Версія документу','№1'),('Статус реєстрації','Зареєстровано')])
+        row, problem=_card_probe(lambda _:html,num(1),detail_url(1),DAY,LV)
+        self.assertIsNone(row)
+        self.assertEqual(problem[0],'public_summary')
+        self.assertFalse(problem[2])
+        sweep_request(self.c,[LV],DAY,DAY)
+        remote={oblast_url(LV,DAY):listing([1]),detail_url(1):html}
+        for _ in range(2):sweep_tick(self.c,remote.__getitem__)
+        self.assertEqual(sweep_status(self.c)['job']['areas'][0]['deferred'],1)
+        self.execute(remote)
+        self.assertEqual(sweep_status(self.c)['job']['areas'][0]['unresolved'],1)
+        self.assertEqual(self.c.execute('SELECT count(*) FROM objects').fetchone()[0],0)

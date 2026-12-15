@@ -64,11 +64,14 @@ async function registryScreen(){
  <p>Після тимчасової помилки повторюємо через 5, 10 і 15 секунд. Якщо картка не відкрилась, повертаємося до неї після восьми відомих записів поспіль або наприкінці області. Якщо й тоді не вдасться, звірте документ вручну.</p>
  <div class="toolbar"><button type="button" id="issueRefresh">Оновити список</button> <a href="/api/sweep-issues.csv" download>Завантажити CSV</a></div>
  <p id="issueStatus" role="status"></p><div id="issueList"></div></details>
+ <section class="panel section"><h2>Офіційний архів</h2>
+ <p>Поточний файл відкритих даних наповнює карту. Живий реєстр перевіряється окремо.</p>
+ <button id="currentarchive">Завантажити поточний архів</button><p id="nationalstatus" role="status"></p></section>
  <section class="panel section"><h2>Звіти</h2><label>Місяць звіту<select id="nationalmonth"><option value="">Усі місяці</option></select></label><div id="nationalreports"></div></section>
  <details class="panel section"><summary>Історичний архів та додаткові об’єкти</summary>
  <p>Архів доповнює старі періоди, але не замінює оновлення живого реєстру.</p>
  <div class="toolbar"><button id="nationalrun">Імпортувати історичний архів</button><button id="freshchernihiv">Оновити додаткові об’єкти</button></div>
- <p id="nationalstatus" role="status"></p><p id="extraStatus" role="status"></p></details></div>`;
+ <p id="extraStatus" role="status"></p></details></div>`;
  const f=el('sweepform'), statusBox=el('sweepstatus'), month=el('nationalmonth');
  let timer, active=null, reports=[], localError='', pollGeneration=0;
  function leave(query){
@@ -101,17 +104,19 @@ async function registryScreen(){
    const complete=active?.areas.filter(a=>['overlap','exhausted'].includes(a.state)).length||0;
    const added=active?.areas.reduce((n,a)=>n+a.new,0)||0;
    const remain=live.due?Math.max(0,Math.ceil((Date.parse(live.due)-Date.now())/86400000)):null;
-   statusBox.textContent=(localError?localError+' · ':'')+(active?`Живий реєстр: ${states[active.state]||active.state} · ${complete}/${active.areas.length} областей · ${added} нових`:'Живого оновлення ще немає.')+
-    (current?` · ${current.region} · ${current.day} · стор. ${current.page}`:'')+
+   const waitingArchive=active?.state==='queued'&&['queued','running'].includes(archive.job?.state);
+   const examined=active?.areas.reduce((n,a)=>n+a.new+a.known+a.other+a.unresolved+(a.deferred||0),0)||0;
+   statusBox.textContent=(localError?localError+' · ':'')+(active?`Живий реєстр: ${states[active.state]||active.state} · ${complete}/${active.areas.length} областей · ${added} нових · опрацьовано ${examined}`:'Живого оновлення ще немає.')+
+    (waitingArchive?' · очікує завершення імпорту архіву':'')+(current?` · ${current.region} · ${current.day} · стор. ${current.page}`:'')+
     (active?.error?' · '+active.error:live.portal_hold?.label?' · '+live.portal_hold.label:'')+(remain===null?'':` · до планового запуску ${remain} дн.`);
-   el('sweepareas').innerHTML=active&&active.areas.length?`<details><summary>Результати по областях</summary>${active.areas.map(a=>`<p>${E(a.region)} · ${E(labels[a.state]||a.state)} · ${a.new} нових · ${a.known} відомих${a.unresolved?' · '+a.unresolved+' не звірено':''}</p>`).join('')}</details>`:'';
+   el('sweepareas').innerHTML=active&&active.areas.length?`<details><summary>Результати по областях</summary>${active.areas.map(a=>`<p>${E(a.region)} · ${E(labels[a.state]||a.state)} · ${a.new} нових · ${a.known} відомих${a.deferred?' · '+a.deferred+' відкладено':''}${a.unresolved?' · '+a.unresolved+' не звірено':''}</p>`).join('')}</details>`:'';
    el('sweeprun').disabled=!!active&&['queued','running','report','paused'].includes(active.state);
    el('sweepresume').hidden=active?.state!=='paused';
    el('sweepresume').disabled=live.portal_hold?.kind==='rate_limit';
    reports=archive.reports||[];
    renderReports();
-   el('nationalrun').disabled=!!archive.job&&['queued','running'].includes(archive.job.state);
-   el('nationalstatus').textContent=archive.job?registrySummary(archive.job):'';
+   el('currentarchive').disabled=el('nationalrun').disabled=!!archive.job&&['queued','running'].includes(archive.job.state);
+   el('nationalstatus').textContent=archive.job?registrySummary(archive.job):'Поточний архів ще не імпортовано.';
    el('freshchernihiv').disabled=['queued','running'].includes(extra.chernihiv?.state);
    el('extraStatus').textContent=extra.chernihiv?.id?'Додаткові об’єкти: '+(extra.chernihiv.error||extra.chernihiv.discovered+' додано'):'';
   }catch(e){if(f.isConnected&&epoch===pollGeneration){localError=e.message;statusBox.textContent=e.message}}
@@ -120,6 +125,7 @@ async function registryScreen(){
  f.onsubmit=e=>{e.preventDefault();const form=new FormData(f);update('live-sweep',{regions:form.getAll('region'),first:form.get('first'),last:form.get('last'),exhaustive:form.has('exhaustive')})};
  bind('sweepresume',()=>update('live-sweep',{resume:true}));
  bind('nationalrun',()=>update('national',{}));
+ bind('currentarchive',()=>update('national',{current_only:true}));
  bind('freshchernihiv',()=>update('fresh',{provider:'chernihiv'}));
  update();
 }
@@ -129,7 +135,7 @@ function bindSweepIssues(){
  const states={queued:'У черзі',running:'Перевіряється',retrying:'Очікує автоматичного повтору',manual_queued:'Ручний повтор у черзі',blocked:'Зупинено джерелом',retry:'Очікує повтору',retry_wait:'Очікує повтору',
   deferred:'Відкладено до завершальної перевірки',unresolved:'Потребує ручної звірки',manual:'Потребує ручної звірки',
   exhausted:'Потребує ручної звірки',resolved:'Звірено',assigned:'Прив’язано',done:'Звірено',failed:'Потребує ручної звірки'};
- const kinds={timeout:'Тайм-аут',connection:'З’єднання',server:'Тимчасова помилка реєстру',access_denied:'Доступ обмежено',format:'Формат картки',missing_region:'Не визначено область',region_mismatch:'Область не збігається',not_applicable:'Поза межами оновлення',network:'Помилка мережі',http:'Помилка реєстру',http_error:'Помилка реєстру',
+ const kinds={timeout:'Тайм-аут',connection:'З’єднання',server:'Тимчасова помилка реєстру',access_denied:'Доступ обмежено',format:'Формат картки',public_summary:'Джерело показує лише коротку картку',missing_region:'Не визначено область',region_mismatch:'Область не збігається',not_applicable:'Поза межами оновлення',network:'Помилка мережі',http:'Помилка реєстру',http_error:'Помилка реєстру',
   rate_limit:'Реєстр обмежив запити',not_found:'Картку не знайдено',parse:'Не вдалося прочитати картку',
   mismatch:'Дані картки не збігаються',identity:'Не підтверджено об’єкт',temporary:'Тимчасова помилка',unknown:'Інша помилка'};
  function original(raw){

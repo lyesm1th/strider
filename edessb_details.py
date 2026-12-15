@@ -342,6 +342,8 @@ def parse_live_permit(number,url,markup,first,last):
         raise ValueError('Номер відкритої картки не збігається')
     title=a.get('Назва об’єкта') or a.get("Назва об'єкта")
     kind=a.get('Тип','')
+    if not kind and a.get('Тип документу') and a.get('Версія документу') and a.get('Статус реєстрації'):
+        raise ValueError('Реєстр показує лише коротку картку без назви, адреси й дати')
     if not any(x in kind.casefold() for x in ('про початок виконання','дозвіл на виконання')):
         if not kind:raise ValueError('Не знайдено тип документа')
         return None
@@ -514,7 +516,10 @@ def sweep_status(c):
         active=dict(r)
         active['regions']=json.loads(r['regions'])
         active['areas']=[dict(a) for a in c.execute(
-            'SELECT region,state,day,page,repeats,new,known,other,unresolved,retry_due FROM live_sweep_areas WHERE sweep=? ORDER BY seq',(r['id'],))]
+            '''SELECT a.region,a.state,a.day,a.page,a.repeats,a.new,a.known,a.other,a.unresolved,a.retry_due,
+               coalesce(d.count,0) AS deferred FROM live_sweep_areas a LEFT JOIN
+               (SELECT region,count(*) AS count FROM live_sweep_issues WHERE sweep=? AND state='deferred' GROUP BY region) d
+               ON a.region=d.region WHERE a.sweep=? ORDER BY a.seq''',(r['id'],r['id']))]
     else:active=None
     last=c.execute("SELECT id,first,last,completed,report_id FROM live_sweeps WHERE full=1 AND state='done' ORDER BY id DESC LIMIT 1").fetchone()
     anchor=c.execute('SELECT started FROM live_schedule_anchor WHERE id=1').fetchone()
@@ -617,7 +622,7 @@ def _card_probe(loader,number,url,day,region):
     try:
         row=parse_live_permit(number,url,markup,day,day)
     except ValueError as error:
-        kind='identity' if 'Номер' in str(error) else 'format'
+        kind='identity' if 'Номер' in str(error) else 'public_summary' if 'коротку картку' in str(error) else 'format'
         return None,(kind,str(error)[:200],False,None,None)
     if row and not row['region']:
         return row,('missing_region','У картці немає підтвердженої області',False,None,None)
