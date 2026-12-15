@@ -1,1 +1,1 @@
-{"version":"0.3.16","channel":"stable","description":"Initial official archive import, independent of live registry holds; clearer coverage and processing status"}
+{"version":"0.3.17","channel":"stable","description":"Native launcher close exits safely and waits for the current launcher operation without freezing the window"}

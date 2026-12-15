@@ -66,12 +66,13 @@ class Window:
         self.demo = False
         self.restart = False
         self.closing = False
+        self.close_requested = False
         self.rejected_commit = None
         self.rejected_reason = None
         root.title('Strider Launcher')
         root.geometry('1000x640');root.resizable(False,False)
         root.configure(bg='#17151c')
-        root.protocol('WM_DELETE_WINDOW', root.iconify)
+        root.protocol('WM_DELETE_WINDOW', self.close)
         # Native title bar uses the OS's dark theme and rounded-corner request where supported.
         if os.name=='nt':
             try:
@@ -357,7 +358,7 @@ class Window:
         self.version.set(f'Версія {version}  ·  ' + ('ДЕМО' if self.demo else 'РОБОЧА БАЗА'))
 
     def submit(self, kind, fn):
-        if self.busy or self.closing:
+        if self.busy or self.closing or self.close_requested:
             return False
         self.busy = True
         for btn in [*self.actions, self.update_btn]:
@@ -386,6 +387,9 @@ class Window:
             while True:
                 kind, val, err = self.events.get_nowait()
                 self.busy = False
+                if self.close_requested:
+                    self.begin_shutdown()
+                    return
                 running=bool(self.runtime.server and self.runtime.server.poll() is None)
                 self.db_status.set(('Демобаза' if self.demo else 'Робоча база')+' · сервер працює' if running else 'Сервер не запущено')
                 self.open_btn.configure(state='normal' if running else 'disabled')
@@ -640,15 +644,42 @@ class Window:
         ttk.Button(f, text='Завантажити та перевірити', command=load).pack(pady=10, anchor='e')
 
     def close(self):
-        if self.busy and not self.restart:
-            messagebox.showinfo('Strider', 'Завершіть поточну операцію перед закриттям.')
+        if self.closing or self.close_requested:
             return
-        if not self.restart and not messagebox.askyesno('Strider', 'Закрити лаунчер та зупинити сервер і резервування?'):
+        if not self.restart and not messagebox.askyesno(
+            'Strider', 'Закрити Strider? Пошук і доступ до робочого вікна зупиняться.'
+        ):
             return
+        self.close_requested = True
+        if self.busy:
+            self.status.set('Завершую поточну операцію, після неї Strider закриється…')
+            return
+        self.begin_shutdown()
+
+    def begin_shutdown(self):
         self.closing = True
-        self.pool.shutdown(wait=True)
-        self.runtime.stop()
-        self.root.destroy()
+        self.status.set('Зупиняю Strider…')
+        for btn in [*self.actions, self.update_btn, self.open_btn]:
+            btn.configure(state='disabled')
+        future = self.pool.submit(self.runtime.stop)
+
+        def finish():
+            if not future.done():
+                self.root.after(100, finish)
+                return
+            try:
+                future.result()
+            except Exception:
+                self.closing = self.close_requested = self.restart = False
+                for btn in self.actions:
+                    btn.configure(state='normal')
+                self.status.set('Не вдалося зупинити Strider. Спробуйте закрити ще раз.')
+                self.root.after(200, self.drain)
+                return
+            self.pool.shutdown(wait=False)
+            self.root.destroy()
+
+        self.root.after(0, finish)
 
 
 def main(home=None, minimized=False):
