@@ -16,6 +16,66 @@ from tkinter import ttk, messagebox, simpledialog, filedialog
 from launcher_engine import Runtime, singleton, DEFAULT_ROOT, read_json, atomic_json, console_python, install
 from cloud_backup import run_once, test_connection, list_backups, download, validated_endpoint, error_label, export_portable, restore_portable_profile
 
+# Two antialiased 76×28 PNG switch states, with a centered and symmetrically inset thumb.
+STARTUP_SWITCH = (
+    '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'
+    'AAAASUVORK5CYII=',
+)
+
 
 class GlassButton:
     """A real mouse/keyboard-operated glass control on the launcher canvas."""
@@ -26,7 +86,7 @@ class GlassButton:
         self.x, self.y, self.w, self.h = x, y, w, h
         self.kind, self.primary = kind, primary
         self.image = self.canvas.create_image(x, y, anchor='nw', tags=self.tag)
-        self.outline = self.canvas.create_rectangle(x+5,y+5,x+w-5,y+h-5,outline='',width=1,tags=self.tag)
+        self.outline = None if primary else self.canvas.create_rectangle(x+5,y+5,x+w-5,y+h-5,outline='',width=1,tags=self.tag)
         self.caption = self.canvas.create_text(x+(26 if icon else w/2),y+h/2,anchor='w' if icon else 'center', text=text, fill='#f5f2f5', font=('Segoe UI',20 if primary else 11,'bold' if primary else 'normal'),tags=self.tag)
         self.symbol = None
         if icon:
@@ -41,16 +101,17 @@ class GlassButton:
     def paint(self):
         visual='disabled' if self.state=='disabled' else 'hover' if self.hover else 'normal'
         self.canvas.itemconfigure(self.image,image=self.owner.images['glass-'+self.kind+'-'+visual])
-        self.canvas.itemconfigure(self.caption,fill='#aaa3af' if self.state=='disabled' else '#f5f2f5')
+        caption='#aaa3af' if self.state=='disabled' else '#ffecbc' if self.primary and self.focused else '#f5f2f5'
+        self.canvas.itemconfigure(self.caption,fill=caption)
         if self.symbol:self.canvas.itemconfigure(self.symbol,fill='#8c8491' if self.state=='disabled' else '#f8f4f7')
-        self.canvas.itemconfigure(self.outline,outline='#f8a6b4' if self.focused and self.state!='disabled' else '')
+        if self.outline is not None:self.canvas.itemconfigure(self.outline,outline='#f8a6b4' if self.focused and self.state!='disabled' else '')
     def configure(self, **kw):
         if 'state' in kw:self.state=kw['state']
         if 'text' in kw:self.canvas.itemconfigure(self.caption,text=kw['text'])
         self.paint()
-    def click(self):
+    def click(self, *, keyboard=False):
         if self.state!='disabled':
-            self.owner.focus_control(self)
+            self.owner.focus_control(self,visible=keyboard)
             return self.command()
 
 
@@ -106,7 +167,6 @@ class Window:
         c.create_line(282,42,282,91,fill='#d84251',width=2)
         c.create_image(304,45,anchor='nw',image=self.images['company-logo'])
         c.create_text(37,108,anchor='w',text='Реєстр будівельних об’єктів',font=('Segoe UI',14),fill='#c1b9c7')
-        c.create_text(965,53,anchor='e',text='РОБОЧИЙ ПРОСТІР',font=('Segoe UI',9,'bold'),fill='#b6a7b7')
         c.create_line(35,140,965,140,fill='#51404d')
         self.version=tk.StringVar();self.status=tk.StringVar(value='Підготовка…');self.cloud=tk.StringVar(value='Резервування: перевірка…');self.info=tk.StringVar(value='')
         self.db_status=tk.StringVar(value='Підготовка локального сервера…')
@@ -129,14 +189,11 @@ class Window:
         self.canvas_var(self.cloud,575,444,width=365,font=('Segoe UI',10),anchor='nw',limit=155)
         self.auto_check=tk.BooleanVar(value=self.runtime.settings.get('check_on_start',True))
         self.toggle_tag='startup_switch'
-        c.create_text(39,547,text='Автоперевірка при запуску',font=('Segoe UI',11),fill='#e4dce7',anchor='w')
-        self.switch_track=c.create_rectangle(267,534,315,560,outline='',fill='#6c6672',tags=self.toggle_tag)
-        self.switch_left=c.create_oval(254,534,280,560,outline='',fill='#6c6672',tags=self.toggle_tag)
-        self.switch_right=c.create_oval(302,534,328,560,outline='',fill='#6c6672',tags=self.toggle_tag)
-        self.switch_knob=c.create_oval(258,538,276,556,fill='#fff',outline='',tags=self.toggle_tag)
+        c.create_text(39,547,text='Автоперевірка при запуску',font=('Segoe UI',11),fill='#e4dce7',anchor='w',tags=self.toggle_tag)
+        self.switch_images=tuple(tk.PhotoImage(data=p) for p in STARTUP_SWITCH)
+        self.switch_body=c.create_image(253,533,anchor='nw',image=self.switch_images[0],tags=self.toggle_tag)
         c.tag_bind(self.toggle_tag,'<Button-1>',lambda e:self.toggle_startup());c.tag_bind(self.toggle_tag,'<Enter>',lambda e:c.configure(cursor='hand2'));c.tag_bind(self.toggle_tag,'<Leave>',lambda e:c.configure(cursor=''))
         self.paint_switch()
-        c.create_text(963,547,text='HTTPS · без Git for Windows',font=('Segoe UI',9),fill='#b7aab9',anchor='e')
         c.create_image(34,571,anchor='nw',image=self.images['glass-toolbar-normal'])
         self.demo_btn=GlassButton(self,44,581,142,42,'small','Демо-режим',self.switch_demo)
         self.github_btn=GlassButton(self,193,581,142,42,'small','Релізи',self.open_releases)
@@ -176,9 +233,9 @@ class Window:
         var.trace_add('write',lambda *args:self.canvas.itemconfigure(item,text=text()))
         return item
 
-    def focus_control(self, control):
+    def focus_control(self, control, *, visible=True):
         if self.focused:self.focused.focused=False;self.focused.paint()
-        self.focused=control;control.focused=True;control.paint();self.canvas.focus_set()
+        self.focused=control;control.focused=visible;control.paint();self.canvas.focus_set()
 
     def cycle_focus(self, step):
         active=[x for x in self.controls if x.state!='disabled']
@@ -188,13 +245,11 @@ class Window:
         return 'break'
 
     def keyboard_activate(self,event):
-        if self.focused:self.focused.click()
+        if self.focused:self.focused.click(keyboard=True)
         return 'break'
 
     def paint_switch(self):
-        on=self.auto_check.get();color='#c9273d' if on else '#625a69'
-        for item in (self.switch_track,self.switch_left,self.switch_right):self.canvas.itemconfigure(item,fill=color)
-        x=306 if on else 258;self.canvas.coords(self.switch_knob,x,538,x+18,556)
+        self.canvas.itemconfigure(self.switch_body,image=self.switch_images[int(self.auto_check.get())])
 
     def toggle_startup(self):
         value=not self.auto_check.get()
