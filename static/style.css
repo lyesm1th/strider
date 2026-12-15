@@ -50,3 +50,8 @@ main{max-width:1800px;margin:0 auto;padding:22px clamp(14px,2.5vw,36px) 36px}h1{
 .contact-links [hidden]{display:none}
 .contact-roles{display:flex;flex-wrap:wrap;gap:.25rem .5rem;align-items:baseline;margin:.35rem 0 .55rem}
 .contact-role{border-radius:.5rem;padding:.15rem .45rem;background:var(--panel,#292833);font-size:.9em}
+.bulk-contact-controls{padding:0 8px 10px}.bulk-contact-controls>.toolbar{margin-top:.4rem}
+.bulk-contact-controls [hidden],.bulk-contact-check[hidden]{display:none!important}
+.bulk-contact-row{display:flex;align-items:center;gap:.25rem}.bulk-contact-row>button.item{flex:1;min-width:0}
+.bulk-contact-check{padding:.3rem;display:flex;align-items:center}.bulk-contact-controls details{margin:.5rem 0 0}.bulk-contact-controls summary{cursor:pointer}
+.bulk-contact-row>.cluster-card{flex:1;min-width:0}

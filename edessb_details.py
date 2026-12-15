@@ -459,6 +459,72 @@ def city_company_contacts(code):
         _CITY_CACHE=(time.monotonic()+86400,parse_city_companies(raw))
     return _CITY_CACHE[1].get(code,[])
 
+# An allowlisted, reviewed official contact page per exact legal code.
+# Never fetch a manager-supplied URL, registry website or search result here.
+REVIEWED_COMPANY_SITES={
+ '23269791':'https://areabud.com.ua/contact',
+ '40670306':'https://big-kiev.com.ua/contacts/',
+ '32461721':'https://oliyar.com.ua/kontakty/',
+ '32126676':'https://city-adm.lviv.ua/lmr/utilities/lkp-munitsypalna-druzhyna/',
+}
+class VerifiedSiteContacts(HTMLParser):
+    def __init__(self):
+        super().__init__();self.script=None;self.structured=[];self.in_footer=0;self.links=[]
+    def handle_starttag(self,tag,attrs):
+        a=dict(attrs)
+        if tag=='footer':self.in_footer+=1
+        if tag=='script' and a.get('type','').lower()=='application/ld+json':self.script=[]
+        if tag=='a' and self.in_footer:
+            v=a.get('href') or ''
+            if v.startswith(('tel:','mailto:')):self.links.append(v)
+    def handle_data(self,s):
+        if self.script is not None:self.script.append(s)
+    def handle_endtag(self,tag):
+        if tag=='footer' and self.in_footer:self.in_footer-=1
+        if tag=='script' and self.script is not None:
+            try:self.structured.append(json.loads(''.join(self.script)))
+            except (ValueError,RecursionError):pass
+            self.script=None
+
+def site_contact_rows(html,url):
+    from urllib.parse import unquote
+    p=VerifiedSiteContacts();p.feed(html)
+    vals=set();nodes=[(x,False) for x in p.structured];remaining=150
+    organization={'Organization','LocalBusiness','Corporation','ProfessionalService','GeneralContractor','GovernmentOrganization'}
+    # Named Person records never become phone/email for the company.
+    while nodes and remaining:
+        x,allowed=nodes.pop();remaining-=1
+        if isinstance(x,list):
+            nodes.extend((v,allowed) for v in x[:50]);continue
+        if not isinstance(x,dict):continue
+        types=x.get('@type',[])
+        types={types} if isinstance(types,str) else {v for v in types[:20] if isinstance(v,str)} if isinstance(types,list) else set()
+        corporate=bool(types&organization or allowed and types=={'ContactPoint'})
+        if corporate:
+            phone=str(x.get('telephone','')).strip()[:120]
+            if re.fullmatch(r'[+0-9 ().-]{8,35}',phone):
+                digits=re.sub(r'\D','',phone)
+                vals.update(('phone',v) for v in _business_phones(digits))
+            vals.update(('email',v) for v in _emails(str(x.get('email',''))[:120]))
+            if 'contactPoint' in x:nodes.append((x['contactPoint'],True))
+        if '@graph' in x:nodes.append((x['@graph'],False))
+    for item in p.links[:40]:
+        kind,value=item.split(':',1);value=unquote(value.split('?',1)[0])[:160]
+        if kind=='mailto':vals.update(('email',v) for v in _emails(value))
+        else:
+            # The footer can also list individual mobiles. Accept geographic
+            # landline prefixes and 0-800 lines, not unknown mobile numbers.
+            vals.update(('phone',v) for v in _business_phones(value)
+                        if re.match(r'\+380(?:3[1-8]|4[134-8]|5[1-7]|6[12459]|800)',v))
+    return [(k,v,url,'Офіційний сайт компанії') for k,v in sorted(vals)]
+
+def reviewed_site_contacts(code,loader=None):
+    url=REVIEWED_COMPANY_SITES.get(code)
+    if not url:return []
+    load=loader or (lambda u:open_public(u,{urlsplit(url).netloc},limit=1024**2))
+    return site_contact_rows(load(url),url)
+
+
 def company_job_summary(c,ids,request=False):
     company_job_schema(c)
     ids=sorted(set(ids))
@@ -482,7 +548,7 @@ def company_job_schema(c):
         state TEXT NOT NULL,due TEXT NOT NULL,attempts INTEGER NOT NULL)""")
     c.execute('CREATE INDEX IF NOT EXISTS idx_public_company_due ON public_company_jobs(state,due)')
 
-def public_company_tick(c,registry=None,city=None):
+def public_company_tick(c,registry=None,city=None,website=None):
     from core import norm
     _init(c);company_job_schema(c)
     stamp=now()
@@ -501,6 +567,9 @@ def public_company_tick(c,registry=None,city=None):
         failed=True
     if 'львів' in norm(job['name']) and ('комунальн' in norm(job['name']) or norm(job['name']).startswith('лкп ')):
         try:rows.extend((city or city_company_contacts)(job['code']))
+        except (OSError,ValueError):pass
+    if not blocked and (website or registry is None):
+        try:rows.extend((website or reviewed_site_contacts)(job['code']))
         except (OSError,ValueError):pass
     stamp=now()
     with c:
@@ -1154,3 +1223,233 @@ def sweep_issue_action(c,user,body):
     else:raise ValueError('Невідома дія')
     c.commit()
     return {'item':_issue_payload(c.execute('SELECT * FROM live_sweep_issues WHERE id=?',(ident,)).fetchone())}
+
+
+# Proof-of-association and files checks for user-selected public procurements.
+import json
+import re
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError, URLError
+
+_EVIDENCE_TENDER = r'(?:UA-\d{4}-\d{2}-\d{2}-\d{6}-[a-z]|[a-f0-9]{32})'
+_EVIDENCE_PROJECT = r'DREAM-UA-\d{6}-[A-Fa-f0-9]{8}'
+_EVIDENCE_TYPES = {
+    'Секційні ворота': r'секційн\w*\s+вор[оі]т\w*|вор[оі]т\w*\s+секційн\w*',
+    'Ворота': r'\bвор(?:от\w*|іт)\b',
+    'Перевантажувальні платформи': r'доклевелер\w*|dock[ -]?levell?er\w*|перевантажувальн\w*\s+платформ\w*|вирівнювальн\w*\s+платформ\w*',
+    'Герметизатори прорізу': r'докшелтер\w*|dock[ -]?shelter\w*|герметизатор\w*\s+(?:проріз|проєм)\w*',
+    'Огорожі': r'\b(?:паркан|огорож|огороджен)\w*\b',
+}
+
+def _evidence_load(url):
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self,*args,**kwargs):return None
+    with build_opener(NoRedirect).open(Request(url,headers={'User-Agent':'Strider/1.0 (public construction evidence)'}),timeout=15) as f:
+        raw=f.read(3*1024**2+1)
+    if len(raw)>3*1024**2:raise ValueError('Публічне джерело завелике')
+    return raw.decode('utf-8-sig')
+
+def _evidence_norm(v):
+    return re.sub(r'[^\w]+',' ',v.casefold()).strip()
+
+def _evidence_html(raw):
+    class Visible(HTMLParser):
+        def __init__(self):super().__init__();self.rows=[];self.skip=0
+        def handle_starttag(self,tag,attrs):
+            if tag in ('script','style','nav','header','footer'):self.skip+=1
+        def handle_endtag(self,tag):
+            if tag in ('script','style','nav','header','footer') and self.skip:self.skip-=1
+        def handle_data(self,s):
+            if not self.skip and s.strip():self.rows.append(s.strip())
+    p=Visible();p.feed(raw);p.close()
+    return p.rows
+
+def _evidence_fields(d, *, dream=False):
+    """Document titles and contract specs metadata only; no named contacts."""
+    groups=[]
+    root_keys={'title','description','name','tenderID','identifier','projectId','publicId','address','location','locality','streetAddress'}
+    doc_keys={'title','description'}
+    def grab(o,keys):
+        return [v for k,v in o.items() if k in keys and isinstance(v,str)] if isinstance(o,dict) else []
+    def children(o,k):
+        v=o.get(k,[])
+        return v if isinstance(v,list) else [v] if isinstance(v,dict) else []
+    root=grab(d,root_keys)
+    groups.append(('Опис проєкту / закупівлі',root))
+    primary=[*root]
+    for item in children(d,'items'):
+        if not isinstance(item,dict):continue
+        texts=grab(item,root_keys)+grab(item.get('deliveryAddress'),root_keys)
+        groups.append(('Позиція закупівлі',texts));primary+=texts
+    for k in ('deliveryAddress','address','location'):
+        primary+=grab(d.get(k),root_keys)
+    for doc in children(d,'documents'):
+        groups.append(('Назва / опис вкладення',grab(doc,doc_keys)))
+    for section,label in (('awards','Рішення про закупівлю'),('contracts','Договір')):
+        for node in children(d,section):
+            if not isinstance(node,dict):continue
+            groups.append((label,grab(node,doc_keys)))
+            for doc in children(node,'documents'):
+                groups.append((label+' · назва / опис вкладення',grab(doc,doc_keys)))
+    return primary,groups
+
+def _evidence_attachment_text(url,kind,loader=None):
+    from xml.etree import ElementTree as ET
+    from zipfile import ZipFile,BadZipFile
+    from io import BytesIO
+    p=urlsplit(url)
+    if p.scheme!='https' or p.netloc!='public-docs.prozorro.gov.ua' or not re.fullmatch(r'/get/[a-f0-9]{32}',p.path) or p.fragment:
+        raise ValueError('Не підтверджено джерело вкладення')
+    if loader:raw=loader(url)
+    else:
+        class DocumentRedirect(HTTPRedirectHandler):
+            def redirect_request(self,req,fp,code,msg,headers,newurl):
+                from urllib.parse import parse_qsl
+                dest=urlsplit(newurl)
+                if (req.full_url!=url or dest.scheme!='https' or dest.netloc!='swift-prod.prozorro.gov.ua'
+                    or dest.fragment or not re.fullmatch(r'/[a-f0-9]{8}/[a-f0-9]{4}/[a-f0-9]{4}/[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{12}',dest.path)
+                    or dest.path.replace('/','')!=p.path.rsplit('/',1)[-1]
+                    or sorted(k for k,_ in parse_qsl(dest.query))!=['temp_url_expires','temp_url_sig']):
+                    raise ValueError('Вкладення перенаправлено на непідтверджене джерело')
+                return super().redirect_request(req,fp,code,msg,headers,newurl)
+        with build_opener(DocumentRedirect).open(Request(url,headers={'User-Agent':'Strider (public procurement evidence)'}),timeout=8) as response:
+            raw=response.read(3*1024**2+1)
+    if not isinstance(raw,bytes) or len(raw)>3*1024**2:raise ValueError('Файл завеликий')
+    if kind=='txt':return raw.decode('utf-8-sig')[:500000]
+    try:
+        with ZipFile(BytesIO(raw)) as z:
+            names=['word/document.xml'] if kind=='docx' else [
+              x for x in z.namelist() if re.fullmatch(r'xl/(?:sharedStrings.xml|worksheets/sheet[0-9]+.xml)',x)][:12]
+            chunks=[];total=0
+            for name in names:
+                if z.namelist().count(name)!=1:continue
+                f=z.getinfo(name);total+=f.file_size
+                if total>3*1024**2 or f.flag_bits&1:raise ValueError('Вкладення завелике або зашифроване')
+                data=z.read(f)
+                if b'<!DOCTYPE' in data.upper() or b'<!ENTITY' in data.upper():raise ValueError('Непідтримуваний XML')
+                xml=ET.fromstring(data,parser=ET.XMLParser(encoding='utf-8'))
+                if kind=='docx':
+                    for paragraph in xml.iter('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p'):
+                        line=''.join(t.text or '' for t in paragraph.iter('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t'))
+                        if line:chunks.append(line)
+                else:
+                    for t in xml.iter():
+                        if t.tag.rsplit('}',1)[-1]=='t' and t.text:chunks.append(t.text)
+            return '\n'.join(chunks)[:500000]
+    except (BadZipFile,ET.ParseError,KeyError) as e:raise ValueError('Не вдалося прочитати вкладення') from e
+
+def _evidence_details(d, groups, result, fetch_files=False, file_loader=None):
+    documents={};signed=[]
+    awards={x.get('id'):x for x in d.get('awards',[]) if isinstance(x,dict) and x.get('id')}
+    for contract in d.get('contracts',[]) or []:
+        if not isinstance(contract,dict) or contract.get('status') not in ('active','terminated') or not contract.get('dateSigned'):continue
+        suppliers=contract.get('suppliers') or awards.get(contract.get('awardID'),{}).get('suppliers') or []
+        for s in suppliers:
+            ident=s.get('identifier') or {} if isinstance(s,dict) else {}
+            if not isinstance(ident,dict) or ident.get('scheme')!='UA-EDR' or not re.fullmatch(r'[0-9]{8}',str(ident.get('id',''))):continue
+            signed.append({'name':str(s.get('name') or ident.get('legalName') or '')[:240],
+                           'code':str(ident.get('id')),'date':str(contract['dateSigned'])[:10],
+                           'number':str(contract.get('contractNumber') or contract.get('contractID') or '')[:120]})
+    result['signed_contracts']=signed[:10]
+    result['title']=str(d.get('title',''))[:400]
+    result['tender_status']=str(d.get('status',''))[:70]
+    entries=list(x for x in d.get('documents',[]) or [] if isinstance(x,dict))
+    for contract in d.get('contracts',[]) or []:
+        if isinstance(contract,dict):entries.extend(x for x in contract.get('documents',[]) or [] if isinstance(x,dict))
+    for item in entries:
+        url=item.get('url','');title=str(item.get('title',''))[:180]
+        if not isinstance(url,str) or not title:continue
+        p=urlsplit(url)
+        if p.scheme!='https' or p.netloc!='public-docs.prozorro.gov.ua' or not re.fullmatch(r'/get/[a-f0-9]{32}',p.path) or p.fragment:continue
+        if item.get('documentType') not in ('technicalSpecifications','biddingDocuments','contractProforma','contractSigned','contractAnnexe') and not re.search(r'договір|кошторис|відомість|специфікац|технічн',title,re.I):continue
+        documents.setdefault(url,{'title':title,'url':url,'format':title.rsplit('.',1)[-1].lower()})
+    result['documents']=list(documents.values())[:16]
+    if not fetch_files:return
+    extracted=0;skipped=0
+    for item in result['documents']:
+        if item['format'] not in ('docx','xlsx','txt') or extracted>=3:
+            skipped+=1;continue
+        try:
+            document=_evidence_attachment_text(item['url'],item['format'],file_loader)
+            if not document.strip():raise ValueError('Файл не має доступного тексту')
+            groups.append(('Вміст: '+item['title'],document.splitlines()[:20000]))
+            item['read']=True;extracted+=1
+        except (OSError,ValueError,UnicodeError,RuntimeError):skipped+=1
+    result['limitations']=['Перевірено опис, позиції, договори та метадані вкладень. '+(f'Прочитано файлів: {extracted}. ' if extracted else '')+
+                           (f'Не прочитано файлів: {skipped} (зокрема PDF, XLS або скани). Відсутність згадки не означає, що обладнання не потрібне.' if skipped else '')]
+
+
+
+def inspect_evidence(url, *, title, address, references=(), loader=None, file_loader=None):
+    """Return a match decision and evidence excerpts; never mutate an object."""
+    if not isinstance(url,str) or len(url)>350 or re.search(r'[\s\\]',url):raise ValueError('Некоректне посилання')
+    p=urlsplit(url)
+    if p.scheme!='https' or p.query or p.fragment:raise ValueError('Очікується публічне HTTPS-посилання без параметрів')
+    pm=re.fullmatch(rf'/(?:uk/)?tender/({_EVIDENCE_TENDER})/?',p.path,re.I)
+    dm=re.fullmatch(rf'/(?:ua/|en/)?(application|pip|project|object)/({_EVIDENCE_PROJECT})/?',p.path,re.I)
+    if p.netloc in ('prozorro.gov.ua','www.prozorro.gov.ua') and pm:
+        source='Prozorro'; remote='https://prozorro.gov.ua/tender/'+pm[1]
+        if re.fullmatch('[a-fA-F0-9]{32}',pm[1]):remote='https://public-api.prozorro.gov.ua/api/2.5/tenders/'+pm[1].lower()
+    elif p.netloc in ('dream.gov.ua','www.dream.gov.ua') and dm:
+        source='DREAM'; remote='https://dream.gov.ua'+p.path
+    else:raise ValueError('Підтримуються лише прямі публічні картки Prozorro та DREAM')
+    d=None
+    result={'source':source,'url':url,'matched':False,'match_basis':None,'mentions':[],'limitations':[]}
+    try:
+        raw=(loader or _evidence_load)(remote)
+    except (HTTPError,URLError,TimeoutError,OSError,UnicodeError,ValueError) as exc:
+        result['limitations']=['Публічне джерело недоступне'+(f' (HTTP {exc.code})' if isinstance(exc,HTTPError) else '')]
+        return result
+    if not isinstance(raw,str) or len(raw)>3*1024**2:raise ValueError('Некоректна відповідь джерела')
+    if '/api/2.5/tenders/' in remote:
+        try:
+            d=json.loads(raw)['data']
+            if not isinstance(d,dict) or str(d.get('id','')).lower()!=pm[1].lower():raise ValueError()
+            primary,groups=_evidence_fields(d)
+            result['tender_id']=d.get('tenderID')
+        except (ValueError,KeyError,TypeError):
+            result['limitations']=['Не підтверджено структуру або ID відкритого запису Prozorro'];return result
+        result['limitations']=['Перевірено опис, позиції та метадані тендера, договорів і вкладень. Файли ТЗ та кошторису не відкривалися.']
+    else:
+        primary=_evidence_html(raw);groups=[('Текст публічної сторінки',primary)]
+        result['limitations']=['Перевірено лише доступний текст публічної сторінки. Файли та дані, які завантажує JavaScript, не аналізувалися.']
+    normalized=_evidence_norm(' '.join(primary))
+    for ref in references:
+        if isinstance(ref,str) and re.fullmatch(rf'(?:{_EVIDENCE_TENDER}|{_EVIDENCE_PROJECT}|[А-ЯІЇЄҐ]{{2}}\d{{12}})',ref.strip(),re.I):
+            r=_evidence_norm(ref)
+            if re.search(r'\b'+re.escape(r)+r'\b',normalized):
+                result['match_basis']='Точне посилання: '+ref.strip();break
+    if not result['match_basis']:
+        # Require a street + exact building number plus shared distinctive title terms.
+        addr=_evidence_norm(address or '')
+        street=re.search(r'\b(?:вул|вулиця|проспект|просп|провулок|пров|бульвар|бул)\s+([а-яіїєґ ]+?)\s+(\d+[а-яіїєґ]?)\b',addr)
+        significant={w[:6] for w in _evidence_norm(title or '').split() if len(w)>=6 and not w.startswith(('будівн','реконс','капіт','ремонт','нового','зовніш','геомет'))}
+        found={w[:6] for w in normalized.split() if len(w)>=6}
+        if street:
+            words=street[1].split()
+            pattern=r'\b'+r'\s+'.join(re.escape(w[:max(4,len(w)-2)])+r'[а-яіїєґ]*' for w in words)+r'\s+'+re.escape(street[2])+r'\b'
+            other=addr[:street.start()]+addr[street.end():]
+            place={('льв' if w.startswith(('львів','львов')) else w[:4]) for w in other.split() if len(w)>=4 and not w.startswith(('буд','будин','номер'))}
+            if place and re.search(pattern,normalized) and any(('льв' if w.startswith(('львів','львов')) else w[:4]) in place for w in normalized.split()) and len(significant & found)>=2:
+                result['match_basis']='Вулиця, номер, населений пункт і ключові слова назви збігаються'
+    if not result['match_basis']:
+        result['limitations'].append('Зв’язок із цією забудовою не підтверджено. Згадки не зараховано.')
+        return result
+    result['matched']=True
+    if d is not None:_evidence_details(d,groups,result,fetch_files=(loader is None or file_loader is not None),file_loader=file_loader)
+    seen=set()
+    for label,rows in groups:
+        for row in rows:
+            for category,regex in _EVIDENCE_TYPES.items():
+                match=re.search(regex,row,re.I)
+                if not match:continue
+                excerpt=re.sub(r'\s+',' ',row[max(0,match.start()-70):match.end()+96]).strip()
+                excerpt=_MAIL.sub('[пошта прихована]',excerpt)
+                excerpt=re.sub(r'(?<![0-9])(?:\+?38[ -]*)?\(?0[0-9]{2}\)?[ .-]*[0-9]{3}[ .-]*[0-9]{2}[ .-]*[0-9]{2}(?![0-9])','[номер приховано]',excerpt)
+                if (category,excerpt) in seen:continue
+                seen.add((category,excerpt))
+                result['mentions'].append({'category':category,'excerpt':excerpt,'section':label})
+                if len(result['mentions'])>=30:return result
+    return result

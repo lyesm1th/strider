@@ -87,6 +87,8 @@ def init(c):
  CREATE TABLE IF NOT EXISTS filters(id INTEGER PRIMARY KEY,user_id INTEGER,name TEXT,query TEXT);
  CREATE TABLE IF NOT EXISTS object_fact_state(object_id INTEGER REFERENCES objects(id),field TEXT,version_id INTEGER REFERENCES versions(id),observed TEXT,value TEXT,PRIMARY KEY(object_id,field));
  CREATE TABLE IF NOT EXISTS note_versions(id INTEGER PRIMARY KEY,note_id INTEGER REFERENCES notes(id),editor INTEGER REFERENCES users(id),at TEXT,old_text TEXT,new_text TEXT);
+ CREATE TABLE IF NOT EXISTS contact_batch_baselines(actor INTEGER NOT NULL, oid INTEGER NOT NULL, stamp TEXT NOT NULL, baseline TEXT NOT NULL, PRIMARY KEY(actor,oid));
+ CREATE TABLE IF NOT EXISTS contact_evidence(oid INTEGER NOT NULL,url TEXT NOT NULL,checked TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(oid,url));
  CREATE TABLE IF NOT EXISTS contact_jobs(company_id INTEGER PRIMARY KEY REFERENCES companies(id),requested TEXT,requested_by INTEGER REFERENCES users(id),status TEXT DEFAULT 'pending',checked TEXT,error TEXT);
  CREATE TABLE IF NOT EXISTS company_checks(id INTEGER PRIMARY KEY,company_id INTEGER REFERENCES companies(id),actor INTEGER REFERENCES users(id),legal_name TEXT,url TEXT,checked TEXT,state TEXT);
  CREATE TABLE IF NOT EXISTS object_aliases(source TEXT,official_id TEXT,object_id INTEGER REFERENCES objects(id),PRIMARY KEY(source,official_id));
@@ -117,6 +119,10 @@ def init(c):
   c.execute("ALTER TABLE registry_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'archive'")
  from edessb_details import fresh_schema,sweep_schema,_init as regional_schema,company_job_schema
  fresh_schema(c);sweep_schema(c);regional_schema(c);company_job_schema(c)
+ c.execute("CREATE TABLE IF NOT EXISTS app_migrations(name TEXT PRIMARY KEY)")
+ if c.execute("INSERT OR IGNORE INTO app_migrations VALUES('website_contact_review')").rowcount:
+  c.execute("UPDATE public_company_jobs SET due=? WHERE state IN ('done','error') AND company_id IN (SELECT id FROM companies WHERE code IN ('23269791','40670306','32461721','32126676'))",(now(),))
+
  c.execute('CREATE INDEX IF NOT EXISTS idx_project_anchor ON objects(project_key,(revision>0 OR project_pinned) DESC,id) WHERE project_key IS NOT NULL AND merged_into IS NULL')
  if c.execute('PRAGMA user_version').fetchone()[0]<7:
   candidates=c.execute("SELECT id FROM objects WHERE source='edessb' AND title GLOB '*:*:*:*' AND lat IS NOT NULL AND lon IS NOT NULL")

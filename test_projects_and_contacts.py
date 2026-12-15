@@ -62,6 +62,14 @@ class Projects(unittest.TestCase):
         self.assertEqual(set(self.visible()),{self.a,self.b})
         self.assertEqual(len(obj_detail(self.c,self.a)['documents']),1)
         self.assertEqual(len(obj_detail(self.c,self.b)['documents']),1)
+    def test_added_month_follows_first_project_not_later_document(self):
+        self.c.execute("UPDATE objects SET added_month='2026-11' WHERE id=?",(self.a,))
+        self.c.execute("UPDATE objects SET added_month='2026-12' WHERE id=?",(self.b,))
+        self.assertEqual(self.visible(added_month=['2026-11']),[self.a])
+        self.assertEqual(self.visible(added_month=['2026-12']),[])
+        self.c.execute("UPDATE objects SET revision=1 WHERE id=?",(self.b,))
+        self.assertEqual(self.visible(added_month=['2026-11']),[self.b])
+        self.assertEqual(self.visible(added_month=['2026-12']),[])
     def test_backfill_old_db(self):
         self.c.execute('UPDATE objects SET project_key=NULL')
         self.c.execute('PRAGMA user_version=6');self.c.commit()

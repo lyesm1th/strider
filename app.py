@@ -29,7 +29,11 @@ def query(c,p,user,raw=False):
  months=vals('added_month')
  if months:
   if len(months)>120 or any(not re.fullmatch(r'\d{4}-(0[1-9]|1[0-2])',m) for m in months):raise ValueError('Невірний місяць додавання')
-  add('o.added_month IN ('+','.join('?' for _ in months)+')',*months)
+  first_month=f'''CASE WHEN o.project_key IS NOT NULL AND o.id={PROJECT_ANCHOR}
+      THEN (SELECT min(peer.added_month) FROM objects peer WHERE peer.project_key=o.project_key
+       AND peer.merged_into IS NULL AND (peer.id=o.id OR (peer.revision=0 AND NOT peer.project_pinned)))
+      ELSE o.added_month END'''
+  add(f'({first_month}) IN ('+','.join('?' for _ in months)+')',*months)
  if vals('q'):
   q='%'+norm(vals('q')[0])+'%';add("(norm(coalesce(o.title,'')||' '||coalesce(o.address,'')||' '||coalesce(o.locality,'')) LIKE ? OR EXISTS(SELECT 1 FROM documents d WHERE d.object_id=o.id AND norm(d.number) LIKE ?) OR EXISTS(SELECT 1 FROM documents d JOIN participants p ON p.document_id=d.id LEFT JOIN companies co ON co.id=p.company_id WHERE d.object_id=o.id AND norm(p.name||' '||coalesce(co.code,'')) LIKE ?))",q,q,q)
  for k in ['start_date','changed','next_action']:
@@ -72,7 +76,7 @@ def project_query(c,p,user):
  # Match official filters against any permit first. Apply manager/workflow
  # filters to the displayed card, not to its untouched document-only twins.
  workflow={'archived','status','exclude_status','owner','exclude_owner','queue','priority','stage','exclude_stage',
-           'start_date_from','start_date_to','next_action_from','next_action_to','no_coords','bbox','sort'}
+           'start_date_from','start_date_to','next_action_from','next_action_to','no_coords','bbox','sort','added_month'}
  inner={k:v for k,v in p.items() if k not in workflow and k not in ('viewport','cell','after','page','map_view')}
  outer={k:v for k,v in p.items() if k in workflow}
  base,args,sel,order=query(c,outer,user)
@@ -199,6 +203,121 @@ def business_crm_search(c,u,oid,code):
   if result.get('assigned'):result['assigned_url']=origin+'/company/personal/user/'+str(result['assigned'])+'/'
  return result
 
+CONTACT_BATCH_LIMIT=12
+CONTACT_CASE_LINKS={'ЛВ051260709234':(
+    'https://dream.gov.ua/ua/application/DREAM-UA-300925-79B64212',
+    'https://prozorro.gov.ua/tender/eeb0ce522b8342d5975b2855e4cce588',
+)}
+
+def contact_priority(o,companies,contacts):
+ stage=o['stage'] or ''
+ recent=False
+ try:recent=(dt.date.fromisoformat(today())-dt.date.fromisoformat(o['stage_date'])).days in range(31)
+ except (TypeError,ValueError):pass
+ early=recent and stage=='Роботи не почались — підтверджено'
+ completed=recent and stage=='Завершено/введено'
+ active=recent and stage in ('Будується','Підготовчі роботи','Призупинено')
+ ordered=[]
+ for p in companies:
+  role=norm(p.get('role'))
+  cid=p.get('id')
+  channels=[x for x in contacts if cid is not None and x['company_id']==cid and x['kind'] in ('phone','email','website')
+            and x['url'] and x['state'] not in ('Потребує звірки','Не знайдено')]
+  if role.startswith('ген') and 'підряд' in role:
+   weight,reason=(90,'Генпідрядник координує виконання робіт. Запитайте, хто закуповує ворота й обладнання.')
+   if early:weight=72
+  elif role in ('замовник','забудовник','замовник за муо'):
+   weight,reason=(82,'Замовник може скерувати до відділу закупівель або відповідального за об’єкт.')
+   if completed:weight=96;reason='Об’єкт завершено; замовник підкаже, хто відповідає за експлуатацію та заміну обладнання.'
+  elif 'проєкт' in role or 'проект' in role:
+   weight,reason=(70,'Проєктувальник може уточнити вимоги до воріт і перевантажувального обладнання.')
+   if early:weight=96;reason='Роботи ще не почалися. Звірте з проєктувальником, що закладено у специфікації.'
+  elif 'субпідряд' in role:
+   weight,reason=(42,'Є зв’язок з об’єктом, але відповідальність за закупівлю воріт не підтверджена.')
+  elif 'підряд' in role:
+   weight,reason=(78,'Підрядник є в документах. Уточніть, чи закупівля обладнання в його обсязі робіт.')
+  else:continue
+  # An office phone is still a route to the responsible party, not proof
+  # that its recipient personally handles procurement.
+  score=weight+(5 if any(x['kind']=='phone' for x in channels) else 2 if any(x['kind']=='email' for x in channels) else 0)
+  ordered.append((score,{'id':cid,'name':p['name'],'role':p['role'],'reason':reason,'role_url':p.get('role_url'),
+                        'phone':any(x['kind']=='phone' for x in channels),'email':any(x['kind']=='email' for x in channels)}))
+ out=[];seen=set()
+ for _,p in sorted(ordered,key=lambda row:-row[0]):
+  key=p['id'] or norm(p['name'])
+  if key in seen:continue
+  seen.add(key);out.append(p)
+ return {'items':out[:3],'stage_verified':bool(early or active or completed)}
+
+def contact_channel_snapshot(c,parties):
+ ids={x['id'] for x in parties if x['id']}
+ contacts=contact_rows(c,ids)
+ return contacts+business_directory_rows(parties,contacts)
+
+def batch_confirmed_contacts(parties,contacts):
+ owners={}
+ for p in parties:
+  if p.get('id') and p['id'] not in owners:owners[p['id']]=p
+ result=[]
+ for x in contacts:
+  cid=x.get('company_id')
+  if cid not in owners or x.get('kind') not in ('phone','email','website'):continue
+  if not x.get('url') or urlparse(x['url']).scheme!='https' or x.get('state') in ('Потребує звірки','Не знайдено'):continue
+  p=owners[cid]
+  result.append({'code':p['code'],'role':p['role'],'company':p['name'],
+    **{k:x.get(k) for k in ('kind','value','url','state','checked')}})
+ return result
+
+def contact_batch(c,u,ids,start=False):
+ from edessb_details import object_contact_lookup,company_job_summary,_after
+ # Never turn arbitrary selections into a region-wide scan.
+ if not isinstance(ids,list) or not 1<=len(ids)<=CONTACT_BATCH_LIMIT:raise ValueError('Виберіть від 1 до 12 об’єктів')
+ if any(isinstance(v,bool) or not re.fullmatch(r'[1-9][0-9]{0,17}',str(v)) for v in ids):raise ValueError('Некоректний об’єкт у списку')
+ ids=list(dict.fromkeys(map(int,ids)))
+ out=[];queued=skipped=0;stamp=now()
+ if start:
+  with c:c.execute('DELETE FROM contact_batch_baselines WHERE stamp<?',(_after(stamp,-7*86400),))
+ for oid in ids:
+  try:o,members=contact_search_subject(c,oid)
+  except LookupError:
+   skipped+=1;continue
+  if o['archived']:skipped+=1;continue
+  parties=object_parties(c,members)
+  cid={x['id'] for x in parties if x['id']}
+  current=batch_confirmed_contacts(parties,contact_channel_snapshot(c,parties))
+  key=lambda x:digest([x['code'],x['kind'],x['value']])
+  row=c.execute('SELECT stamp,baseline FROM contact_batch_baselines WHERE actor=? AND oid=?',(u['id'],oid)).fetchone()
+  if start and (not row or row['stamp']<_after(stamp,-1800)):
+   with c:
+    c.execute('INSERT OR REPLACE INTO contact_batch_baselines VALUES(?,?,?,?)',
+      (u['id'],oid,stamp,json.dumps([key(x) for x in current])))
+   row=c.execute('SELECT stamp,baseline FROM contact_batch_baselines WHERE actor=? AND oid=?',(u['id'],oid)).fetchone()
+  if not row:skipped+=1;continue
+  status=object_contact_lookup(c,members,request=start)
+  status.update(company_job_summary(c,cid,request=start))
+  queued+=int(bool(status['pending'] or status['companies_pending']))
+  baseline=set(json.loads(row['baseline']))
+  out.append({'id':oid,'title':o['title'] or 'Без назви','pending':status['pending'],
+    'companies_pending':status['companies_pending'],'failed':status['failed'],
+    'new_contacts':[x for x in current if key(x) not in baseline]})
+ return {'objects':len(out),'queued':queued,'skipped':skipped,'items':out}
+
+def contact_evidence_path(c,oid,url=None):
+ o,members=contact_search_subject(c,oid)
+ slots=','.join('?' for _ in members)
+ numbers=[r[0] for r in c.execute(f'SELECT number FROM documents WHERE object_id IN ({slots})',members) if r[0]]
+ options=list(dict.fromkeys(link for n in numbers for link in CONTACT_CASE_LINKS.get(n,())))
+ if not url:
+  return {'options':options,'results':[json.loads(r[0]) for r in c.execute(
+    'SELECT payload FROM contact_evidence WHERE oid=? ORDER BY checked DESC,url LIMIT 10',(oid,))]}
+ from edessb_details import inspect_evidence
+ result=inspect_evidence(url,title=o['title'] or '',address=o['address'] or '',references=numbers)
+ if result.get('matched'):
+  with c:
+   c.execute('INSERT OR REPLACE INTO contact_evidence VALUES(?,?,?,?)',(oid,result['url'],now(),json.dumps(result,ensure_ascii=False)))
+   c.execute('DELETE FROM contact_evidence WHERE oid=? AND rowid NOT IN (SELECT rowid FROM contact_evidence WHERE oid=? ORDER BY checked DESC,rowid DESC LIMIT 10)',(oid,oid))
+ return result
+
 def map_results(c,p,user):
  try:s,w,n,e=map(float,(p.get('viewport') or [''])[0].split(','))
  except ValueError:raise ValueError('Невірні межі карти')
@@ -241,8 +360,8 @@ def obj_detail(c,oid):
  out['versions']=[dict(r) for r in c.execute(f'SELECT v.*,d.number FROM versions v JOIN documents d ON d.id=v.document_id WHERE d.object_id IN ({slots}) ORDER BY v.received DESC,v.id DESC',members)]
  out['related_cards']=members
  out['companies']=object_parties(c,members)
- out['contacts']=contact_rows(c,{x['id'] for x in out['companies'] if x['id']})
- out['contacts']+=business_directory_rows(out['companies'],out['contacts'])
+ out['contacts']=contact_channel_snapshot(c,out['companies'])
+ out['contact_priority']=contact_priority(o,out['companies'],out['contacts'])
  for k,sql in {'notes':'SELECT n.*,u.name author_name FROM notes n LEFT JOIN users u ON u.id=n.author WHERE object_id=? ORDER BY n.id DESC','actions':'SELECT a.*,u.name assignee_name FROM actions a LEFT JOIN users u ON u.id=a.assignee WHERE object_id=? ORDER BY a.closed IS NOT NULL,a.due,a.id','audit':'SELECT id,at,kind,actor FROM audit WHERE object_id=? ORDER BY id DESC'}.items():
   out[k]=[dict(r) for r in c.execute(sql,(oid,))]
  out['note_versions']=[dict(r) for r in c.execute('SELECT v.* FROM note_versions v JOIN notes n ON n.id=v.note_id WHERE n.object_id=? ORDER BY v.id DESC',(oid,))]
@@ -870,6 +989,17 @@ class Handler(BaseHTTPRequestHandler):
      self.send_header('X-Content-Type-Options','nosniff')
      self.end_headers();copyfileobj(fp,self.wfile)
     return
+   if path=='/api/object-contact-batch':
+    if os.environ.get('STRIDER_DEMO')=='1':raise PermissionError('Пакетний пошук доступний у робочому режимі')
+    ids=self.body().get('ids') if post else qs.get('id',[])
+    return self.send(202 if post else 200,contact_batch(c,u,ids,start=post))
+   evidence=re.fullmatch(r'/api/object-contact-evidence/([1-9][0-9]{0,17})',path)
+   if evidence:
+    if os.environ.get('STRIDER_DEMO')=='1':raise PermissionError('Пошук документів доступний у робочому режимі')
+    url=self.body().get('url') if post else None
+    if post and (not isinstance(url,str) or not 0<len(url)<=500):raise ValueError('Вставте публічне посилання Prozorro або DREAM')
+    try:return self.send(200,contact_evidence_path(c,int(evidence[1]),url))
+    except OSError:return self.send(502,{'error':'Публічне джерело тимчасово не відповідає'})
    contact_path=re.fullmatch(r'/api/object-contact-search/([1-9][0-9]{0,17})(/bitrix)?',path)
    if contact_path:
     if os.environ.get('STRIDER_DEMO')=='1':raise PermissionError('Пошук контактів доступний у робочому режимі')

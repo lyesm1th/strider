@@ -35,6 +35,11 @@ with tempfile.TemporaryDirectory() as tmp:
             page.goto(root)
             page.locator('[name=name]').fill('qa');page.locator('[name=password]').fill('strider-contact-test')
             page.get_by_role('button',name='Увійти').click()
+            page.get_by_role('button',name='Вибрати для пошуку').click()
+            page.locator('[data-bulk-id]').first.check()
+            expect(page.locator('#bulkCount')).to_have_text('Вибрано 1 з 12')
+            with closing(connect(db)) as c:
+                assert c.execute('SELECT count(*) FROM object_contact_requests').fetchone()[0]==0
             page.locator('section.list button[data-id]').first.click()
             page.get_by_role('button',name='Документи й зміни').click()
             page.locator('#tabbody summary').click()
@@ -47,12 +52,16 @@ with tempfile.TemporaryDirectory() as tmp:
             assert 'object_id' not in version.inner_text() and 'ЄДЕССБ · тип 2' not in version.inner_text()
             page.get_by_role('button',name='Компанії й контакти').click()
             expect(page.locator('#tabbody')).to_contain_text('+380322377204')
+            expect(page.get_by_role('heading',name='З кого почати')).to_be_visible()
+            page.get_by_text('Договори й технічні вимоги',exact=True).click()
+            expect(page.get_by_role('button',name='Перевірити знайдені джерела')).to_be_visible()
+            assert not errors,errors
             expect(page.get_by_role('link',name='Досьє YouControl ↗')).to_have_attribute('href','https://youcontrol.com.ua/catalog/company_details/35774634/')
             page.get_by_text('Додати перевірений робочий контакт',exact=True).click()
             page.locator('[name=phone]').fill('+380322000001')
             page.locator('[name=email]').fill('office@example.com')
             page.locator('[name=website]').fill('https://example.com/contact')
-            page.locator('[name=url]').fill('https://example.com/contact')
+            page.locator('[data-verify-company] [name=url]').fill('https://example.com/contact')
             page.get_by_text('Додати публічний робочий номер власника',exact=True).click()
             page.locator('[name=owner_phone]').fill('+380322000002')
             page.get_by_role('button',name='Зберегти контакт').click()
@@ -73,6 +82,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert c.execute('SELECT number FROM object_contact_requests').fetchone()[0]=='ЛВ051260709234'
                 assert c.execute("SELECT count(*) FROM public_company_jobs WHERE state='queued'").fetchone()[0]==1
             assert not errors,errors
+            page.get_by_role('button',name='← До об’єктів').click()
+            page.locator('#bulkStart').click()
+            expect(page.locator('#bulkResult summary')).to_contain_text('Об’єктів: 1')
+            expect(page.locator('#bulkResult summary')).to_contain_text('нових контактів: 0')
+            with closing(connect(db)) as c:
+                assert c.execute('SELECT count(*) FROM contact_batch_baselines').fetchone()[0]==1
             browser.close()
     finally:proc.terminate();proc.wait(timeout=10)
 print('CONTACT_UI_OK: labeled archive values, no raw codes, verified phone, targeted queue, read-only Bitrix fixture')
