@@ -1,1 +1,1 @@
-{"version":"0.3.25","channel":"stable","description":"Recover stopped contact worker and show accurate search queue state without bypassing retries"}
+{"version":"0.3.26","channel":"stable","description":"Explain deferred live registry cards and preserve the search position during repeated source failures"}

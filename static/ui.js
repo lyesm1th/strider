@@ -181,8 +181,9 @@ async function registryScreen(){
    const examined=active?.areas.reduce((n,a)=>n+a.new+a.known+a.other+a.unresolved+(a.deferred||0),0)||0;
    statusBox.textContent=(localError?localError+' · ':'')+(active?`Живий реєстр: ${states[active.state]||active.state} · ${complete}/${active.areas.length} областей · ${added} нових · опрацьовано ${examined}`:'Живого оновлення ще немає.')+
     (waitingArchive?' · очікує завершення імпорту архіву':'')+(current?` · ${current.region} · ${current.day} · стор. ${current.page}`:'')+
+    (!active?.error&&current?.reasons?.length?` · Переважна причина (${current.reasons[0].total}): ${current.reasons[0].label}`:'')+
     (active?.error?' · '+active.error:live.portal_hold?.label?' · '+live.portal_hold.label:'')+(remain===null?'':` · до планового запуску ${remain} дн.`);
-   el('sweepareas').innerHTML=active&&active.areas.length?`<details><summary>Результати по областях</summary>${active.areas.map(a=>`<p>${E(a.region)} · ${E(labels[a.state]||a.state)} · ${a.new} нових · ${a.known} відомих${a.deferred?' · '+a.deferred+' відкладено':''}${a.unresolved?' · '+a.unresolved+' не звірено':''}</p>`).join('')}</details>`:'';
+   el('sweepareas').innerHTML=active&&active.areas.length?`<details><summary>Результати по областях</summary>${active.areas.map(a=>`<p>${E(a.region)} · ${E(labels[a.state]||a.state)} · ${a.new} нових · ${a.known} відомих${a.deferred?' · '+a.deferred+' відкладено':''}${a.unresolved?' · '+a.unresolved+' не звірено':''}${(a.reasons||[]).map(x=>`<br><small>${E(x.total)} · ${E(x.label)}</small>`).join('')}</p>`).join('')}</details>`:'';
    el('sweeprun').disabled=!!active&&['queued','running','report','paused'].includes(active.state);
    el('sweepresume').hidden=active?.state!=='paused';
    el('sweepresume').disabled=live.portal_hold?.kind==='rate_limit';

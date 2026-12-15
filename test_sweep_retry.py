@@ -60,6 +60,24 @@ class SweepRetryTest(unittest.TestCase):
         oid=result['item']['object_id']
         self.assertEqual(tuple(c.execute('SELECT region,lat,lon FROM objects WHERE id=?',(oid,)).fetchone()),(VO,None,None))
         self.assertFalse(sweep_issue_list(c)['items'])
+    def test_repeated_short_cards_pause_and_resume_without_skipping_next_card(self):
+        c=self.c;sweep_request(c,[LV],DAY,DAY)
+        calls=[]
+        def load(url):
+            calls.append(url)
+            if url==oblast_url(LV,DAY):return listing([111,112,113,114])
+            if url==detail_url(114):return detail(114)
+            return '<div>unexpected layout</div>'
+        for _ in range(8):sweep_tick(c,load)
+        j=sweep_status(c)['job']
+        self.assertEqual((j['state'],j['areas'][0]['deferred']),('paused',3))
+        self.assertIn('Три картки поспіль',j['error'])
+        self.assertNotIn(detail_url(114),calls)
+        sweep_request(c,resume=True)
+        sweep_tick(c,load)
+        self.assertIn(detail_url(114),calls)
+        self.assertEqual(sweep_status(c)['job']['areas'][0]['new'],1)
+
     def test_bad_markup_gets_one_tail_attempt_and_one_explicit_manual_retry(self):
         c=self.c;sweep_request(c,[LV],DAY,DAY)
         calls=[]

@@ -821,7 +821,7 @@ def sweep_schema(c):
     c.execute("CREATE INDEX IF NOT EXISTS idx_sweep_new ON live_sweep_seen(sweep,result,number)")
 
     area_columns={r[1] for r in c.execute('PRAGMA table_info(live_sweep_areas)')}
-    for name,decl in [('finish_state','TEXT'),('retry_due','TEXT'),('list_attempts','INTEGER NOT NULL DEFAULT 0')]:
+    for name,decl in [('finish_state','TEXT'),('retry_due','TEXT'),('list_attempts','INTEGER NOT NULL DEFAULT 0'),('card_failure_kind','TEXT'),('card_failure_streak','INTEGER NOT NULL DEFAULT 0')]:
         if name not in area_columns:c.execute(f'ALTER TABLE live_sweep_areas ADD COLUMN {name} {decl}')
     if 'hold_kind' not in {r[1] for r in c.execute('PRAGMA table_info(live_sweeps)')}:
         c.execute('ALTER TABLE live_sweeps ADD COLUMN hold_kind TEXT')
@@ -852,6 +852,13 @@ def sweep_status(c):
                coalesce(d.count,0) AS deferred FROM live_sweep_areas a LEFT JOIN
                (SELECT region,count(*) AS count FROM live_sweep_issues WHERE sweep=? AND state='deferred' GROUP BY region) d
                ON a.region=d.region WHERE a.sweep=? ORDER BY a.seq''',(r['id'],r['id']))]
+        reasons={}
+        for problem in c.execute("""SELECT region,error_kind,min(error) AS label,count(*) AS total
+             FROM live_sweep_issues WHERE sweep=? AND state IN ('deferred','manual','blocked','retrying')
+             GROUP BY region,error_kind ORDER BY region,total DESC,error_kind""",(r['id'],)):
+            group=reasons.setdefault(problem['region'],[])
+            if len(group)<3:group.append({k:problem[k] for k in ('error_kind','label','total')})
+        for area in active['areas']:area['reasons']=reasons.get(area['region'],[])
     else:active=None
     last=c.execute("SELECT id,first,last,completed,report_id FROM live_sweeps WHERE full=1 AND state='done' ORDER BY id DESC LIMIT 1").fetchone()
     anchor=c.execute('SELECT started FROM live_schedule_anchor WHERE id=1').fetchone()
@@ -1040,6 +1047,17 @@ def _sweep_step(c,loader):
         if row:values.update(title=row.get('title'),address=row.get('address'))
         if problem:values.update(error_kind=problem[0],error=problem[1])
         c.execute('UPDATE live_sweep_issues SET '+','.join(k+'=?' for k in values)+' WHERE id=?',(*values.values(),issue['id']))
+    def defer_or_pause(problem,**fields):
+        kind,label,_,_,_=problem
+        systemic=kind in ('format','identity','public_summary','missing_region','region_mismatch','timeout','connection','server')
+        streak=(area['card_failure_streak']+1 if area['card_failure_kind']==kind else 1) if systemic else 0
+        if streak<3:
+            store(card_failure_streak=streak,card_failure_kind=kind if systemic else None,**fields)
+            return
+        store(card_failure_streak=0,card_failure_kind=None,**fields)
+        transient=kind in ('timeout','connection','server')
+        wait=_after(now(),900) if transient else None
+        pause(f'Три картки поспіль: {label}. Збережено місце зупинки.',None,wait)
     def begin_tail(reason,**fields):store(state='tail',finish_state=reason,retry_due=None,**fields)
     def advance():
         if area['next_page']:
@@ -1059,20 +1077,18 @@ def _sweep_step(c,loader):
         row,problem=_card_probe(loader,issue['number'],issue['url'],issue['day'],area['region'])
         attempts=issue['attempts']+1
         if problem and problem[3]:
-            # Respect the whole portal's restriction. This was still the final attempt for this card.
-            issue_state(issue,'manual',attempts,problem,row)
-            seen(issue['number'],'unresolved')
-            store(unresolved=area['unresolved']+1)
+            # A portal-wide response is not a completed per-card verification.
+            issue_state(issue,'deferred',attempts,problem,row,problem[4])
             pause(problem[1],problem[3],problem[4])
         elif problem:
             issue_state(issue,'manual',attempts,problem,row)
             seen(issue['number'],'unresolved')
-            store(unresolved=area['unresolved']+1)
+            defer_or_pause(problem,unresolved=area['unresolved']+1)
         else:
             oid,new=_store_live_card(c,row)
             issue_state(issue,'resolved',attempts,row=row,object_id=oid)
             seen(issue['number'],'new' if new else 'other')
-            store(new=area['new']+int(new),other=area['other']+int(not new))
+            store(new=area['new']+int(new),other=area['other']+int(not new),card_failure_streak=0,card_failure_kind=None)
         return True
     if area['listing'] is None:
         try:
@@ -1129,7 +1145,7 @@ def _sweep_step(c,loader):
             else:
                 issue_state(issue,'deferred',attempts,problem,row)
                 seen(number,'deferred')
-                store(offset=area['offset']+1,repeats=0,retry_due=None)
+                defer_or_pause(problem,offset=area['offset']+1,repeats=0,retry_due=None)
             return True
         oid,new=_store_live_card(c,row)
         added=int(new);outcome='new' if new else 'other'
@@ -1137,7 +1153,7 @@ def _sweep_step(c,loader):
     seen(number,outcome)
     streak=area['repeats']+1 if outcome=='known' else 0
     fields=dict(offset=area['offset']+1,repeats=streak,new=area['new']+added,known=area['known']+int(outcome=='known'),
-                other=area['other']+int(outcome=='other'))
+                other=area['other']+int(outcome=='other'),card_failure_streak=0,card_failure_kind=None)
     if streak>=REGION_REPEAT_STOP and not r['exhaustive']:begin_tail('overlap',**fields)
     else:store(state='running',retry_due=None,**fields)
     return True
