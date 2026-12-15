@@ -142,6 +142,7 @@ def _init(c):
     c.execute("CREATE INDEX IF NOT EXISTS regional_lookups_document ON regional_lookups(document_id)")
     c.execute("CREATE TABLE IF NOT EXISTS regional_lookup_clock(id INTEGER PRIMARY KEY CHECK(id=1), due TEXT NOT NULL)")
     c.execute("CREATE TABLE IF NOT EXISTS regional_requested(region TEXT PRIMARY KEY)")
+    c.execute("CREATE TABLE IF NOT EXISTS object_contact_requests(number TEXT PRIMARY KEY, requested TEXT NOT NULL)")
 
 
 def _scope(regions):
@@ -185,6 +186,59 @@ def enqueue_regions(c, regions):
     return regional_status(c,regions)
 
 
+OBJECT_CONTACT_LIMIT=24
+
+def object_contact_documents(c,members):
+    slots=','.join('?' for _ in members)
+    return [r for r in c.execute(f"""SELECT d.id,d.number,d.current_hash,d.issued,j.state,j.due,card.checked,card.payload
+        FROM documents d LEFT JOIN regional_lookups j ON j.document_id=d.id AND j.version=coalesce(d.current_hash,'')
+        LEFT JOIN public_permit_cards card ON card.document_id=d.id
+        WHERE d.object_id IN ({slots}) AND d.source='edessb' ORDER BY d.issued DESC,d.id DESC""",members)
+        if r['number'] and PERMIT.fullmatch(r['number'])]
+
+def _recent_card(row,stamp):
+    if not row['checked'] or row['checked']<_after(stamp,-86400):return False
+    try:data=json.loads(row['payload'])
+    except (ValueError,TypeError):return False
+    return isinstance(data,dict) and data.get('_format')==2 and data.get('_hash')==row['current_hash']
+
+def object_contact_lookup(c,members,request=False):
+    stamp=now()
+    if request:c.execute('BEGIN IMMEDIATE')
+    _init(c)
+    docs=object_contact_documents(c,members)
+    if request:
+        # A repeated click cannot create additional requests. Keep search
+        # bounded and reuse the region worker's public rate limits.
+        outstanding=c.execute("""SELECT count(*) FROM object_contact_requests r
+             JOIN regional_lookups j USING(number) WHERE j.state IN ('queued','running')""").fetchone()[0]
+        capacity=max(0,min(OBJECT_CONTACT_LIMIT,100-outstanding))
+        for d in docs:
+            if _recent_card(d,stamp) or d['state']=='running':continue
+            if d['state'] in ('no_card','failed') and d['due']>_after(stamp,-3600):continue
+            exists=c.execute('SELECT 1 FROM object_contact_requests WHERE number=?',(d['number'],)).fetchone()
+            if d['state']=='queued' and exists:continue
+            if not capacity:break
+            c.execute("""INSERT INTO regional_lookups(number,document_id,version,state,due) VALUES(?,?,?,'queued',?)
+                ON CONFLICT(number) DO UPDATE SET version=excluded.version,state='queued',
+                 attempts=0,due=excluded.due,phones=0,error=NULL WHERE regional_lookups.state!='running'""",
+                 (d['number'],d['id'],d['current_hash'] or '',stamp))
+            c.execute('INSERT OR REPLACE INTO object_contact_requests VALUES(?,?)',(d['number'],stamp))
+            capacity-=1
+        c.commit()
+        docs=object_contact_documents(c,members)
+    known=checked=pending=failed=0
+    for d in docs:
+        fresh=_recent_card(d,stamp)
+        checked+=bool(fresh)
+        if fresh:continue
+        if d['state'] in ('queued','running'):pending+=1
+        elif d['state'] in ('no_card','failed'):failed+=1
+        else:known+=1
+    clock=c.execute('SELECT due FROM regional_lookup_clock WHERE id=1 AND due>?',(stamp,)).fetchone() if pending else None
+    return {'total':len(docs),'checked':checked,'pending':pending,'failed':failed,'unsearched':known,
+            'waiting_for_portal':bool(clock and clock[0]>_after(stamp,90))}
+
 def _pause(c, stamp):
     c.execute('INSERT INTO regional_lookup_clock VALUES(1,?) ON CONFLICT(id) DO UPDATE SET due=max(due,excluded.due)',(stamp,))
 
@@ -215,7 +269,7 @@ def store_permit_result(c,doc,result,parties,stamp):
               json.dumps({'companies':allowed,'url':result['url'],'_hash':doc['current_hash'],'_format':2},ensure_ascii=False)))
     return len(phones)
 
-def regional_tick(c):
+def regional_tick(c,target_only=False):
     """Call serially under the worker lock; processes at most one permit."""
     _init(c)
     stamp=now()
@@ -223,7 +277,12 @@ def regional_tick(c):
         c.execute("UPDATE regional_lookups SET state='queued' WHERE state='running' AND due<=?",(stamp,))
         if c.execute('SELECT 1 FROM regional_lookup_clock WHERE due>?',(stamp,)).fetchone():
             return False
-        job=c.execute("""SELECT j.* FROM regional_lookups j JOIN documents d ON d.id=j.document_id
+        job=c.execute("""SELECT j.* FROM object_contact_requests r
+            JOIN regional_lookups j USING(number) JOIN documents d ON d.id=j.document_id
+            JOIN objects o ON o.id=d.object_id WHERE j.state='queued' AND j.due<=?
+            AND o.merged_into IS NULL AND o.archived=0 ORDER BY r.requested DESC,j.number LIMIT 1""",(stamp,)).fetchone()
+        if not job and not target_only:
+            job=c.execute("""SELECT j.* FROM regional_lookups j JOIN documents d ON d.id=j.document_id
             JOIN objects o ON o.id=d.object_id WHERE j.state='queued' AND j.due<=?
             AND o.merged_into IS NULL AND o.archived=0 ORDER BY o.priority DESC,j.due,j.number LIMIT 1""",(stamp,)).fetchone()
         if not job:return False
@@ -248,6 +307,7 @@ def regional_tick(c):
     finished=now()
     with c:
         _pause(c,_after(finished,delay))
+        if state in TERMINAL:c.execute('DELETE FROM object_contact_requests WHERE number=?',(job['number'],))
         c.execute('UPDATE regional_lookups SET state=?,due=?,phones=?,error=? WHERE number=?',
                   (state,_after(finished,delay if state=='queued' else 0),phones,error,job['number']))
     return True

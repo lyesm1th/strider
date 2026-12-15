@@ -151,12 +151,53 @@ def business_directory_rows(parties,existing):
   item=BUSINESS_DIRECTORY.get(p.get('code'),{})
   url=item.get('source')
   if not url:continue
-  for kind,value in [('phone',item.get('phone')),('email',item.get('email')),('website',url)]:
+  for kind,value in [('phone',item.get('phone')),('email',item.get('email')),('website',url if not item.get('source_label') else None)]:
    k=(p['id'],kind)
    if value and k not in seen:
-    out.append({'company_id':p['id'],'kind':kind,'value':value,'url':url,'checked':item['checked'],'state':'Офіційний сайт компанії'})
+    out.append({'company_id':p['id'],'kind':kind,'value':value,'url':url,'checked':item['checked'],'state':item.get('source_label','Офіційний сайт компанії')})
     seen.add(k)
  return out
+
+def municipal_contact_candidates(c,o,members):
+ # Local official municipal/OVD documents only. Keep the source separate;
+ # no auto-merge or ownership/CRM changes for a supplemental candidate.
+ slots=','.join('?' for _ in members)
+ provenance="d.source IN ('chernihiv-muo','municipal-muo','ovd')"
+ rows=c.execute(f"""SELECT DISTINCT d.number,d.issued,d.url,d.source,x.title,x.address,p.name,p.role,co.code
+   FROM objects x JOIN documents d ON d.object_id=x.id
+   JOIN versions v ON v.document_id=d.id AND v.hash=d.current_hash
+   LEFT JOIN participants p ON p.document_id=d.id AND p.version_id=v.id
+   LEFT JOIN companies co ON co.id=p.company_id
+   WHERE {provenance}
+   AND (x.id IN ({slots}) OR
+      (x.region=? AND x.merged_into IS NULL AND x.archived=0 AND norm(x.title)=? AND x.address=?))
+   ORDER BY d.issued DESC LIMIT 20""",(*members,o['region'],norm(o['title']),o['address'] or ''))
+ out=[]
+ for r in rows:
+  u=urlparse(r['url'] or '')
+  if u.scheme!='https' or not u.hostname or not (u.hostname.endswith('.gov.ua') or u.hostname in ('gov.ua','city-adm.lviv.ua','opendata.city-adm.lviv.ua')):continue
+  if r['name'] and not r['role']:continue
+  out.append(dict(r))
+ return out
+
+def contact_search_subject(c,oid):
+ o=c.execute('SELECT * FROM objects WHERE id=? AND merged_into IS NULL',(oid,)).fetchone()
+ if not o:raise LookupError('Об’єкт не знайдено')
+ return o,project_members(c,oid)
+
+def business_crm_search(c,u,oid,code):
+ if u['role']!='admin':raise PermissionError('Перевірка контактів у Bitrix доступна адміністратору')
+ if not isinstance(code,str) or not re.fullmatch(r'(?!0{8})[0-9]{8}',code):raise ValueError('Невірний ЄДРПОУ')
+ o,members=contact_search_subject(c,oid)
+ # POST because a separate, explicit user click transmits the code; the
+ # gateway methods used below are read-only and never save contacts locally.
+ if not any(p['code']==code for p in object_parties(c,members)):raise ValueError('Цієї компанії немає в документах об’єкта')
+ gw,slot,origin=crm_gateway(crm_env())
+ result=gw.company_by_edrpou(code)
+ if result['state']=='found' and origin:
+  result['url']=origin+'/crm/company/details/'+str(result['id'])+'/'
+  if result.get('assigned'):result['assigned_url']=origin+'/company/personal/user/'+str(result['assigned'])+'/'
+ return result
 
 def map_results(c,p,user):
  try:s,w,n,e=map(float,(p.get('viewport') or [''])[0].split(','))
@@ -829,6 +870,23 @@ class Handler(BaseHTTPRequestHandler):
      self.send_header('X-Content-Type-Options','nosniff')
      self.end_headers();copyfileobj(fp,self.wfile)
     return
+   contact_path=re.fullmatch(r'/api/object-contact-search/([1-9][0-9]{0,17})(/bitrix)?',path)
+   if contact_path:
+    if os.environ.get('STRIDER_DEMO')=='1':raise PermissionError('Пошук контактів доступний у робочому режимі')
+    oid=int(contact_path[1]);o,members=contact_search_subject(c,oid)
+    if contact_path[2]:
+     if not post:return self.send(405,{'error':'Запустіть перевірку з картки'})
+     from credentials import BitrixFailure
+     try:return self.send(200,business_crm_search(c,u,oid,self.body().get('code')))
+     except BitrixFailure as e:return self.send(502,{'error':str(e)})
+    if post:
+     self.body()
+     if o['archived']:raise ValueError('Картка в архіві. Спочатку поверніть її в роботу.')
+    from edessb_details import object_contact_lookup
+    result=object_contact_lookup(c,members,request=post)
+    result['municipal']=municipal_contact_candidates(c,o,members)
+    result['bitrix']=u['role']=='admin' and crm_env()['mode'] in ('test','live')
+    return self.send(202 if post else 200,result)
    if path=='/api/regional-contacts':
     from edessb_details import enqueue_regions,regional_status
     if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})

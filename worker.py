@@ -243,10 +243,13 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--config',default='sources.json');p.add_argument('--once',action='store_true');p.add_argument('--no-backup',action='store_true');p.add_argument('--backup-dir',default='backups');p.add_argument('--retention',type=int,default=30);a=p.parse_args();c=connect();init(c)
  while True:
   conf=json.loads(Path(a.config).read_text(encoding='utf-8')) if Path(a.config).exists() else {}
+  from edessb_details import fresh_tick,regional_tick
+  contact_work=False
+  try:
+   with lock('registry:public-pages'):contact_work=regional_tick(c,target_only=True)
+  except (RuntimeError,sqlite3.Error):c.rollback()
   busy=registry_iteration(c,conf.get('edessb_registry',{}))
-  # Archive import remains an explicit historical action, not a live update.
-  if not busy:
-   from edessb_details import fresh_tick,regional_tick
+  if not busy and not contact_work:
    try:
     with lock('registry:public-pages'):
      if not fresh_tick(c):regional_tick(c)

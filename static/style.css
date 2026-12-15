@@ -45,3 +45,6 @@ main{max-width:1800px;margin:0 auto;padding:22px clamp(14px,2.5vw,36px) 36px}h1{
 #picker-road .leaflet-control a{color:#18222c}
 .picker-tools{display:flex;align-items:center;gap:.5rem 1rem;flex-wrap:wrap}
 .picker-tools p{flex:1 1 22rem;margin:.25rem 0}
+
+.contact-links{display:flex;align-items:baseline;flex-wrap:wrap;gap:.4rem 1rem;margin:.55rem 0}
+.contact-links [hidden]{display:none}

@@ -98,7 +98,7 @@ class BitrixTransport:
     _HOSTS = ('bitrix24.com', 'bitrix24.eu', 'bitrix24.ua', 'bitrix24.de', 'bitrix24.pl', 'bitrix24.fr',
               'bitrix24.es', 'bitrix24.it', 'bitrix24.com.br', 'bitrix24.mx', 'bitrix24.in', 'bitrix24.uk')
     _METHODS = {'crm.lead.fields','crm.lead.get','crm.lead.list','crm.lead.add','crm.duplicate.findbycomm',
-                'crm.timeline.comment.add','crm.timeline.comment.list'}
+                'crm.timeline.comment.add','crm.timeline.comment.list','crm.requisite.list','crm.company.get'}
     _WRITE = {'crm.lead.add','crm.timeline.comment.add'}
 
     def __init__(self, webhook, key_field, *, opener=None):
@@ -185,6 +185,39 @@ class BitrixTransport:
             if start in starts:break
             starts.add(start)
         raise BitrixFailure('Bitrix24 не повернув повний список; потрібна ручна звірка.')
+
+    def company_by_edrpou(self, code):
+        import re
+        if not isinstance(code,str) or not re.fullmatch(r'(?!0{8})[0-9]{8}',code):
+            raise ValueError('Некоректний ЄДРПОУ.')
+        raw=self._request('crm.requisite.list',{'filter':{'=ENTITY_TYPE_ID':4,'=RQ_EDRPOU':code},
+            'select':['ENTITY_TYPE_ID','ENTITY_ID','RQ_EDRPOU']})
+        rows=raw['result']
+        if not isinstance(rows,list):
+            raise BitrixFailure('Bitrix24 не підтвердив пошук за ЄДРПОУ.')
+        ids=set()
+        for r in rows:
+            if not isinstance(r,dict) or str(r.get('RQ_EDRPOU','')).strip()!=code or str(r.get('ENTITY_TYPE_ID'))!='4':
+                raise BitrixFailure('Bitrix24 повернув неперевірений результат.')
+            ids.add(self._id(r.get('ENTITY_ID')))
+        if (raw.get('next') is not None or len(ids)>1):return {'state':'ambiguous'}
+        if not ids:return {'state':'missing'}
+        company=ids.pop()
+        row=self._request('crm.company.get',{'id':company})['result']
+        if not isinstance(row,dict) or self._id(row.get('ID'))!=company:
+            raise BitrixFailure('Bitrix24 не підтвердив компанію.')
+        channels={}
+        for k in ('PHONE','EMAIL'):
+            values=[]
+            for r in (row.get(k) or [])[:30]:
+                if not isinstance(r,dict) or r.get('VALUE_TYPE')!='WORK':continue
+                v=str(r.get('VALUE','')).strip()
+                valid=re.fullmatch(r'[+0-9() .-]{7,28}',v) if k=='PHONE' else re.fullmatch(r'[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+',v)
+                if valid and v not in values:values.append(v[:160])
+            channels[k.lower()]=values[:5]
+        responsible=str(row.get('ASSIGNED_BY_ID',''))
+        return {'state':'found','id':company,'name':str(row.get('TITLE',''))[:240],
+                'assigned':int(responsible) if re.fullmatch(r'[1-9][0-9]{0,17}',responsible) else None,**channels}
 
     def preflight(self):
         schema=self._request('crm.lead.fields',{})['result']
@@ -304,6 +337,9 @@ class FakeBitrixTransport:
         self.notes={}
         self.create_calls=0
         self.attach_calls=0
+
+    def company_by_edrpou(self, code):
+        return {'state':'missing'}
 
     def preflight(self):return {'lead_read':True,'write_verified':False,'fixture':True,'caps':BitrixTransport.caps()}
 
