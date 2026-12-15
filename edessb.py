@@ -175,29 +175,51 @@ def archive_filename_period(url):
         except ValueError:pass
     return None
 
-def archive(cache, historical=None):
-    from html.parser import HTMLParser
+def _archive_open(url, timeout=60):
     from urllib.request import Request, build_opener, HTTPRedirectHandler
-    from urllib.parse import urlsplit, urljoin
-    import os,time
-    def permitted(url):
-        u=urlsplit(url)
-        if u.scheme!='https' or u.netloc!='data.gov.ua':raise ValueError('Джерело має бути data.gov.ua через HTTPS')
-        return url
+    from urllib.parse import urlsplit
+    def permitted(u):
+        p=urlsplit(u)
+        if p.scheme!='https' or p.netloc!='data.gov.ua':raise ValueError('Джерело має бути data.gov.ua через HTTPS')
+        return u
     class Redirect(HTTPRedirectHandler):
         def redirect_request(self,req,fp,code,msg,headers,newurl):
             return super().redirect_request(req,fp,code,msg,headers,permitted(newurl))
-    opener=build_opener(Redirect)
-    def get(url):return opener.open(Request(permitted(url),headers={'User-Agent':'Strider/0.3.4 (open government data importer)'}),timeout=60)
+    return build_opener(Redirect).open(Request(permitted(url),headers={'User-Agent':'Strider (open government data importer)'}),timeout=timeout)
+
+def archive_catalog():
+    """Check the official resource HTML only; do not open the ZIP."""
+    from html.parser import HTMLParser
+    from urllib.parse import urlsplit, urljoin
     class Links(HTMLParser):
         current=None
+        def __init__(self):
+            super().__init__()
+            self.parts=[]
+        def handle_data(self,data):
+            self.parts.append(data)
         def handle_starttag(self,tag,attrs):
             a=dict(attrs)
             if tag=='a' and 'resource-url-analytics' in a.get('class','').split() and not self.current:
                 url=urljoin(CATALOG,a.get('href',''))
-                p=urlsplit(url).path
-                if '/resource/f33311fa-dc3f-4398-a3f1-88e7d20c8e2b/download/' in p and re.fullmatch(r'public_data_[0-9_-]+\.zip',p.rsplit('/',1)[-1]):
-                    self.current=permitted(url)
+                p=urlsplit(url)
+                if p.scheme=='https' and p.netloc=='data.gov.ua' and '/resource/f33311fa-dc3f-4398-a3f1-88e7d20c8e2b/download/' in p.path and archive_filename_period(url):
+                    self.current=url
+    with _archive_open(CATALOG,15) as page:
+        data=page.read(4*1024**2+1)
+    if len(data)>4*1024**2:raise ValueError('Сторінка ресурсу завелика')
+    links=Links();links.feed(data.decode('utf-8'))
+    if not links.current:raise ValueError('Не знайдено поточний файл ресурсу ЄДЕССБ')
+    plain=' '.join(' '.join(links.parts).split())
+    version=re.search(r'\b(\d{1,9})\s*[—–-]\s*чинна\b',plain,re.I)
+    md5=re.search(r'Контрольна сума файлу\s+([a-f0-9]{32})\b',plain,re.I)
+    version=version.group(1) if version else None
+    checksum=md5.group(1).lower() if md5 else None
+    token=hashlib.sha256(json.dumps([links.current,version,checksum]).encode()).hexdigest()
+    return {'url':links.current,'period':archive_filename_period(links.current),'version':version,'token':token,'md5':checksum}
+
+def archive(cache, historical=None, *, candidate=None):
+    import os
     cache=Path(cache);cache.mkdir(parents=True,exist_ok=True)
     if historical:
         if historical not in HISTORY:raise ValueError('Невідома архівна версія')
@@ -206,34 +228,43 @@ def archive(cache, historical=None):
         period={'from':first,'to':last}
         stem=f'edessb-historical-{revision}'
     else:
-        with get(CATALOG) as page:
-            data=page.read(4*1024**2+1)
-        if len(data)>4*1024**2:raise ValueError('Сторінка ресурсу завелика')
-        links=Links();links.feed(data.decode('utf-8'))
-        if not links.current:raise ValueError('Не знайдено поточний файл ресурсу ЄДЕССБ')
-        url=links.current;period=archive_filename_period(url)
+        chosen=candidate or archive_catalog()
+        url=chosen['url'];period=chosen['period']
+        token=chosen['token']
         stem='edessb-current'
     dest=cache/(stem+'.zip');meta=cache/(stem+'.json')
     try:m=json.loads(meta.read_text(encoding='utf-8'))
     except (ValueError,OSError):m={}
-    if dest.is_file() and m.get('url')==url and m.get('size')==dest.stat().st_size and m.get('sha') and (historical or time.time()-dest.stat().st_mtime<86400):
+    if dest.is_file() and m.get('url')==url and m.get('size')==dest.stat().st_size and m.get('sha') and (historical or m.get('token')==token):
         return dest,m['sha'],period
+    # Upgrade older cache entries without repeating the full download if the
+    # public checksum proves the local ZIP is exactly today's publication.
+    if not historical and chosen.get('md5') and dest.is_file() and m.get('url')==url and m.get('size')==dest.stat().st_size and dest.stat().st_size<=MAX_ZIP:
+        md=hashlib.md5(usedforsecurity=False);sha=hashlib.sha256()
+        with dest.open('rb') as f:
+            while chunk:=f.read(1024**2):
+                md.update(chunk);sha.update(chunk)
+        if md.hexdigest()==chosen['md5']:
+            meta.write_text(json.dumps({'url':url,'size':dest.stat().st_size,'sha':sha.hexdigest(),'token':token,'version':chosen['version']}),encoding='utf-8')
+            return dest,sha.hexdigest(),period
     tmp=cache/(stem+'.tmp')
     try:
-        h=hashlib.sha256();n=0
-        with get(url) as r,tmp.open('wb') as out:
+        h=hashlib.sha256();md=hashlib.md5(usedforsecurity=False);n=0
+        with _archive_open(url) as r,tmp.open('wb') as out:
             expected=r.headers.get('Content-Length')
             while chunk:=r.read(1024**2):
                 n+=len(chunk)
                 if n>MAX_ZIP:raise ValueError('Архів ЄДЕССБ перевищує ліміт завантаження')
-                h.update(chunk);out.write(chunk)
+                h.update(chunk);md.update(chunk);out.write(chunk)
             if expected and n!=int(expected):raise ValueError('Архів завантажено не повністю')
+        if not historical and chosen.get('md5') and md.hexdigest()!=chosen['md5']:
+            raise ValueError('Контрольна сума не збігається з даними порталу')
         with zipfile.ZipFile(tmp) as z:
             if not z.infolist():raise ValueError('Порожній ZIP')
             if historical and z.namelist()!=[f'public_data_{first}_{last}.json']:
                 raise ValueError('Назва історичного файлу не відповідає перевіреному періоду')
         os.replace(tmp,dest)
-        meta.write_text(json.dumps({'url':url,'size':n,'sha':h.hexdigest()}),encoding='utf-8')
+        meta.write_text(json.dumps({'url':url,'size':n,'sha':h.hexdigest(),'token':None if historical else token,'version':None if historical else chosen['version']}),encoding='utf-8')
         return dest,h.hexdigest(),period
     finally:tmp.unlink(missing_ok=True)
 

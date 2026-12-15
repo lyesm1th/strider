@@ -887,19 +887,10 @@ def sweep_request(c,regions=(),first=None,last=None,*,exhaustive=False,resume=Fa
         c.commit()
         return sweep_status(c)
     dt_last=dt.date.fromisoformat(last or today())
-    if first:
-        dt_first=dt.date.fromisoformat(first)
-    else:
-        # A later automatic catch-up does not silently discard days when the PC was off.
-        prior=c.execute("SELECT last FROM live_sweeps WHERE full=1 AND state='done' ORDER BY id DESC LIMIT 1").fetchone()
-        dt_first=dt_last-dt.timedelta(days=29)
-        if prior:dt_first=min(dt_first,dt.date.fromisoformat(prior['last']))
-        else:
-            archive=c.execute("SELECT n.period FROM national_reports n JOIN registry_runs r ON r.id=n.run_id WHERE r.kind='archive' ORDER BY n.completed DESC LIMIT 1").fetchone()
-            if archive and archive['period']:
-                period=json.loads(archive['period'])
-                if isinstance(period,dict) and period.get('to'):
-                    dt_first=min(dt_first,dt.date.fromisoformat(period['to'])+dt.timedelta(days=1))
+    # A standard live run always covers the previous 30 calendar dates, inclusive.
+    # Historical backfill is opt-in via the archive or explicit dates, not a side
+    # effect of when a cumulative ZIP was downloaded.
+    dt_first=dt.date.fromisoformat(first) if first else dt_last-dt.timedelta(days=29)
     if dt_last<dt_first or dt_last>dt.date.fromisoformat(today()) or dt_first<dt.date(2020,7,6):
         raise ValueError('Виберіть чинний період державного реєстру')
     stamp=now()
@@ -913,6 +904,11 @@ def sweep_request(c,regions=(),first=None,last=None,*,exhaustive=False,resume=Fa
     return sweep_status(c)
 
 SWEEP_RETRY_DELAYS=(5,10,15)
+_PUBLIC_INCOMPLETE_PAUSES=tuple(f'Три картки поспіль: {label}. Збережено місце зупинки.' for label in (
+    'Реєстр показує лише коротку картку без назви, адреси й дати',
+    'У картці немає підтвердженої області',
+))
+
 
 
 def sweep_failure(error, stamp):
@@ -999,6 +995,15 @@ def sweep_tick(c,loader=None):
     stamp=now()
     hold=c.execute('SELECT * FROM live_portal_hold WHERE id=1').fetchone()
     if hold['kind'] and (not hold['until'] or hold['until']>stamp):return True
+    # Resume legacy v0.3.26 pauses caused solely by legitimately incomplete
+    # cards. Keep the exact area, cursor and existing deferred items intact.
+    stale=c.execute("""SELECT id FROM live_sweeps WHERE state='paused' AND hold_kind IS NULL
+                     AND retry_after IS NULL AND error IN (?,?) ORDER BY id LIMIT 1""",
+                     _PUBLIC_INCOMPLETE_PAUSES).fetchone()
+    if stale:
+        c.execute("UPDATE live_sweeps SET state='queued',error=NULL,stamped=? WHERE id=? AND state='paused'",
+                  (stamp,stale['id']))
+        c.commit()
     load=loader or (lambda url:open_public(url,{'e-construction.gov.ua'}))
     did_fetch=False
     def fetch_once(url):
@@ -1049,7 +1054,10 @@ def _sweep_step(c,loader):
         c.execute('UPDATE live_sweep_issues SET '+','.join(k+'=?' for k in values)+' WHERE id=?',(*values.values(),issue['id']))
     def defer_or_pause(problem,**fields):
         kind,label,_,_,_=problem
-        systemic=kind in ('format','identity','public_summary','missing_region','region_mismatch','timeout','connection','server')
+        # A short published card is a valid response, not a source outage.
+        # Likewise, an omitted address is item-level, not evidence that the
+        # whole regional list failed. Preserve both for the bounded tail.
+        systemic=kind in ('format','identity','region_mismatch','timeout','connection','server')
         streak=(area['card_failure_streak']+1 if area['card_failure_kind']==kind else 1) if systemic else 0
         if streak<3:
             store(card_failure_streak=streak,card_failure_kind=kind if systemic else None,**fields)
@@ -1073,6 +1081,15 @@ def _sweep_step(c,loader):
                            ORDER BY id LIMIT 1""",(r['id'],area['region'])).fetchone()
         if not issue:
             store(state=area['finish_state'] or 'exhausted',retry_due=None)
+            return True
+        existing=c.execute("SELECT object_id FROM documents WHERE source='edessb' AND official_id=?",
+                           (issue['number'],)).fetchone()
+        if existing:
+            # The official archive may have filled this record since the first pass.
+            # The document number, not a name/address guess, identifies the same record.
+            issue_state(issue,'resolved',issue['attempts'],object_id=existing[0])
+            seen(issue['number'],'other')
+            store(other=area['other']+1,card_failure_streak=0,card_failure_kind=None)
             return True
         row,problem=_card_probe(loader,issue['number'],issue['url'],issue['day'],area['region'])
         attempts=issue['attempts']+1
@@ -1182,6 +1199,27 @@ def _manual_issue_tick(c,loader):
             c.execute("UPDATE live_sweep_issues SET state='resolved',error_kind='not_applicable',error='Картка не належить до цього оновлення',attempts=attempts+1,due=NULL,stamped=? WHERE id=?",(now(),issue['id']))
     c.commit()
     return True
+
+
+def reconcile_archived_sweep_issues(c):
+    """Use a newly imported official document to resolve earlier public-card gaps."""
+    matches=c.execute("""SELECT i.id,i.sweep,i.region,i.number,d.object_id,s.result
+        FROM live_sweep_issues i
+        JOIN documents d ON d.source='edessb' AND d.official_id=i.number
+        LEFT JOIN live_sweep_seen s ON s.sweep=i.sweep AND s.region=i.region AND s.number=i.number
+        WHERE i.state IN ('blocked','retrying','deferred','manual','manual_queued')""").fetchall()
+    stamp=now()
+    for row in matches:
+        c.execute("""UPDATE live_sweep_issues SET state='resolved',object_id=?,due=NULL,stamped=?
+                     WHERE id=? AND state<>'resolved'""",(row['object_id'],stamp,row['id']))
+        if row['result'] in ('deferred','unresolved'):
+            c.execute("UPDATE live_sweep_seen SET result='other' WHERE sweep=? AND region=? AND number=?",
+                      (row['sweep'],row['region'],row['number']))
+            c.execute("""UPDATE live_sweep_areas SET other=other+1,
+                         unresolved=max(0,unresolved-?) WHERE sweep=? AND region=?""",
+                      (int(row['result']=='unresolved'),row['sweep'],row['region']))
+    c.commit()
+    return len(matches)
 
 
 def _issue_payload(row):

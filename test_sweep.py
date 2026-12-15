@@ -86,6 +86,16 @@ class SweepTest(unittest.TestCase):
         self.assertIn('403',p['job']['error'])
         sweep_request(self.c,resume=True)
         self.assertEqual(sweep_status(self.c)['job']['state'],'queued')
+    def test_default_live_window_is_exactly_thirty_dates_despite_old_archive(self):
+        stamp=now()
+        cur=self.c.execute("INSERT INTO registry_runs(regions,state,requested,updated,kind) VALUES('[]','done',?,?,'archive')",(stamp,stamp))
+        self.c.execute("INSERT INTO national_reports VALUES(?,?,?,?,?,?,?)",
+                       (cur.lastrowid,stamp,DAY[:7],'older.gz','',0,'{"from":"2025-01-01","to":"2025-11-01"}'))
+        self.c.commit()
+        j=sweep_request(self.c,[LV])['job']
+        self.assertEqual(j['last'],DAY)
+        self.assertEqual((dt.date.fromisoformat(j['last'])-dt.date.fromisoformat(j['first'])).days,29)
+
     def test_schedule_anchor_keeps_monthly_check_on_live_source(self):
         with patch('worker.DB',self.root/'test.sqlite3'),patch('edessb_details.sweep_tick',return_value=False):
             live_schedule(self.c,True)

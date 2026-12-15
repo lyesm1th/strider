@@ -78,6 +78,47 @@ class SweepRetryTest(unittest.TestCase):
         self.assertIn(detail_url(114),calls)
         self.assertEqual(sweep_status(c)['job']['areas'][0]['new'],1)
 
+    def test_valid_short_cards_do_not_pause_or_fake_map_positions(self):
+        c=self.c;sweep_request(c,[LV],DAY,DAY)
+        def short(n):
+            return ''.join(f'<div class="object-info-item"><div class="object-info_left">{k}</div><div class="object-info_right">{v}</div></div>'
+                           for k,v in [('Тип документу','Дозвільний документ'),('Реєстраційний номер в ЄДЕССБ',num(n)),('Версія документу','№1'),('Статус реєстрації','Зареєстровано')])
+        remote={oblast_url(LV,DAY):listing([111,112,113,115,114]),detail_url(114):detail(114)}
+        remote.update({detail_url(i):short(i) for i in (111,112,113)})
+        remote[detail_url(115)]=detail(115).replace('Адреса</div>','Індекс</div>').replace(f'{LV} обл., Тест, будинок 1','12345')
+        for _ in range(17):sweep_tick(c,remote.__getitem__)
+        j=sweep_status(c)['job']
+        self.assertEqual((j['state'],j['areas'][0]['new'],j['areas'][0]['unresolved']),('report',1,4))
+        o=c.execute('SELECT lat,lon FROM objects WHERE official_id=?',('permit:'+num(114),)).fetchone()
+        self.assertEqual(tuple(o),(None,None))
+        self.assertEqual(c.execute('SELECT count(*) FROM objects').fetchone()[0],9)
+
+    def test_legacy_short_pause_unblocks_without_losing_cursor_or_queue(self):
+        from edessb_details import _PUBLIC_INCOMPLETE_PAUSES
+        c=self.c;sweep_request(c,[LV],DAY,DAY)
+        remote={oblast_url(LV,DAY):listing([111,114]),detail_url(111):'<div>broken</div>',detail_url(114):detail(114)}
+        for _ in range(2):sweep_tick(c,remote.__getitem__)
+        c.execute("UPDATE live_sweeps SET state='paused',error=?,hold_kind=NULL,retry_after=NULL",(_PUBLIC_INCOMPLETE_PAUSES[0],));c.commit()
+        loading=[]
+        def load(url):loading.append(url);return remote[url]
+        sweep_tick(c,load)
+        j=sweep_status(c)['job']
+        self.assertEqual(loading,[detail_url(114)])
+        self.assertEqual((j['state'],j['areas'][0]['new'],j['areas'][0]['deferred']),('running',1,1))
+
+    def test_archive_reconciles_prior_issue_by_exact_official_id(self):
+        from edessb_details import reconcile_archived_sweep_issues
+        c=self.c;sweep_request(c,[LV],DAY,DAY)
+        remote={oblast_url(LV,DAY):listing([111]),detail_url(111):'<div>broken</div>'}
+        for _ in range(12):sweep_tick(c,remote.__getitem__)
+        self.assertEqual(sweep_status(c)['job']['areas'][0]['unresolved'],1)
+        ingest(c,'edessb',[dict(document_id=num(111),object_id='permit:'+num(111),title='Склад з архіву',region=LV,issued=DAY,lat=49.81,lon=24.03)])
+        self.assertEqual(reconcile_archived_sweep_issues(c),1)
+        self.assertEqual(reconcile_archived_sweep_issues(c),0)
+        self.assertEqual(tuple(c.execute('SELECT state,object_id IS NOT NULL FROM live_sweep_issues').fetchone()),('resolved',1))
+        a=sweep_status(c)['job']['areas'][0]
+        self.assertEqual((a['unresolved'],a['other']),(0,1))
+
     def test_bad_markup_gets_one_tail_attempt_and_one_explicit_manual_retry(self):
         c=self.c;sweep_request(c,[LV],DAY,DAY)
         calls=[]

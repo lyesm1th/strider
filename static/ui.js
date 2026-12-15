@@ -123,7 +123,7 @@ async function registryScreen(){
  root.innerHTML=`<div class="card">
  <button id="registryback">← До об’єктів</button><h1>Оновлення ЄДЕССБ</h1>
  <section class="panel section"><h2>Живий реєстр</h2>
- <p>Області перевіряються по черзі від свіжих дат до старих. Якщо вибір порожній, перевіряється вся Україна.</p>
+ <p>За замовчуванням: останні 30 днів, включно з сьогодні. Області перевіряються від свіжих дат до старих. Без вибору перевіряється вся Україна.</p>
  <form id="sweepform"><div class="chips">${opts.registryRegions.map(r=>`<label><input type="checkbox" name="region" value="${E(r)}" ${selected.includes(r)?'checked':''}>${E(r)}</label>`).join(' ')}</div>
  <details><summary>Період і повна перевірка</summary><div class="toolbar">
  <label>Від (необов’язково)<input type="date" name="first" max="${E(me.today)}"></label>
@@ -134,19 +134,20 @@ async function registryScreen(){
  <button type="button" id="freshobjects">Відкрити знайдені об’єкти</button></div></form>
  <p id="sweepstatus" role="status">Перевіряю стан…</p><div id="sweepareas"></div></section>
  <details class="panel section" id="sweepissues"><summary>Помилки та ручна звірка</summary>
- <p>Після тимчасової помилки повторюємо через 5, 10 і 15 секунд. Якщо картка не відкрилась, повертаємося до неї після восьми відомих записів поспіль або наприкінці області. Якщо й тоді не вдасться, звірте документ вручну.</p>
+ <p>Після тимчасової помилки повторюємо через 5, 10 і 15 секунд. Якщо картка не відкрилась, повертаємося до неї після восьми відомих записів поспіль або наприкінці області. Короткі картки й записи без підтвердженої області не зупиняють пошук і не створюють точок навмання. Якщо їх не доповнить архів або повторний запит, вони лишаться в ручній звірці.</p>
  <div class="toolbar"><button type="button" id="issueRefresh">Оновити список</button> <a href="/api/sweep-issues.csv" download>Завантажити CSV</a></div>
  <p id="issueStatus" role="status"></p><div id="issueList"></div></details>
  <section class="panel section"><h2>Офіційний архів</h2>
- <p>Поточний файл відкритих даних наповнює карту. Живий реєстр перевіряється окремо.</p>
- <button id="currentarchive">Завантажити поточний архів</button><p id="nationalstatus" role="status"></p></section>
- <section class="panel section"><h2>Звіти</h2><label>Місяць звіту<select id="nationalmonth"><option value="">Усі місяці</option></select></label><div id="nationalreports"></div></section>
+ <p>Портал публікує накопичувальний файл із зазначеним періодом. Перевірка читає лише каталог, а ZIP завантажується після підтвердження. Живий реєстр перевіряється окремо.</p>
+ <div class="toolbar"><button id="checkarchive">Перевірити офіційний архів</button><button id="currentarchive" disabled>Імпортувати перевірений архів</button></div>
+ <p id="archivemetadata" role="status"></p><p id="nationalstatus" role="status"></p></section>
+ <section class="panel section"><div class="toolbar"><h2>Звіти</h2><button type="button" id="yearobjects">Об’єкти за 12 місяців</button></div><label>Місяць звіту<select id="nationalmonth"><option value="">Усі місяці</option></select></label><div id="nationalreports"></div></section>
  <details class="panel section"><summary>Історичний архів та додаткові об’єкти</summary>
  <p>Архів доповнює старі періоди, але не замінює оновлення живого реєстру.</p>
  <div class="toolbar"><button id="nationalrun">Імпортувати історичний архів</button><button id="freshchernihiv">Оновити додаткові об’єкти</button></div>
  <p id="extraStatus" role="status"></p></details></div>`;
  const f=el('sweepform'), statusBox=el('sweepstatus'), month=el('nationalmonth');
- let timer, active=null, reports=[], localError='', pollGeneration=0;
+ let timer, active=null, reports=[], localError='', pollGeneration=0, checkedArchive=null, archiveBusy=false;
  function leave(query){
   pollGeneration++;clearTimeout(timer);
   if(query!==undefined)params=new URLSearchParams(query);
@@ -154,6 +155,15 @@ async function registryScreen(){
  }
  bind('registryback',()=>leave());
  bindSweepIssues();
+ bind('yearobjects',()=>{
+  // The registry supplies today's Kyiv date. Clamp February 29 instead of
+  // letting Date roll it into March in non-leap years.
+  const [y,m,d]=me.today.split('-').map(Number);
+  const max=new Date(Date.UTC(y-1,m,0)).getUTCDate();
+  const from=new Date(Date.UTC(y-1,m-1,Math.min(d,max))).toISOString().slice(0,10);
+  const q=new URLSearchParams({issued_from:from,issued_to:me.today,sort:'issued'});
+  return leave(q);
+ });
  bind('freshobjects',()=>{const q=new URLSearchParams('feed=portal&sort=added');for(const r of active?.regions||[])if(active.regions.length<opts.registryRegions.length)q.append('region',r);return leave(q)});
  function renderReports(){
   const previous=month.value;
@@ -179,7 +189,7 @@ async function registryScreen(){
    const remain=live.due?Math.max(0,Math.ceil((Date.parse(live.due)-Date.now())/86400000)):null;
    const waitingArchive=active?.state==='queued'&&['queued','running'].includes(archive.job?.state);
    const examined=active?.areas.reduce((n,a)=>n+a.new+a.known+a.other+a.unresolved+(a.deferred||0),0)||0;
-   statusBox.textContent=(localError?localError+' · ':'')+(active?`Живий реєстр: ${states[active.state]||active.state} · ${complete}/${active.areas.length} областей · ${added} нових · опрацьовано ${examined}`:'Живого оновлення ще немає.')+
+   statusBox.textContent=(localError?localError+' · ':'')+(active?`Живий реєстр: ${states[active.state]||active.state} · ${complete}/${active.areas.length} областей · ${added} нових · опрацьовано ${examined} · ${active.first} — ${active.last}`:'Живого оновлення ще немає.')+
     (waitingArchive?' · очікує завершення імпорту архіву':'')+(current?` · ${current.region} · ${current.day} · стор. ${current.page}`:'')+
     (!active?.error&&current?.reasons?.length?` · Переважна причина (${current.reasons[0].total}): ${current.reasons[0].label}`:'')+
     (active?.error?' · '+active.error:live.portal_hold?.label?' · '+live.portal_hold.label:'')+(remain===null?'':` · до планового запуску ${remain} дн.`);
@@ -189,7 +199,9 @@ async function registryScreen(){
    el('sweepresume').disabled=live.portal_hold?.kind==='rate_limit';
    reports=archive.reports||[];
    renderReports();
-   el('currentarchive').disabled=el('nationalrun').disabled=!!archive.job&&['queued','running'].includes(archive.job.state);
+   const archiveRunning=!!archive.job&&['queued','running'].includes(archive.job.state);
+   el('nationalrun').disabled=archiveRunning;
+   el('currentarchive').disabled=archiveRunning||archiveBusy||!checkedArchive;
    el('nationalstatus').textContent=archive.job?registrySummary(archive.job):'Поточний архів ще не імпортовано.';
    el('freshchernihiv').disabled=['queued','running'].includes(extra.chernihiv?.state);
    el('extraStatus').textContent=extra.chernihiv?.id?'Додаткові об’єкти: '+(extra.chernihiv.error||extra.chernihiv.discovered+' додано'):'';
@@ -199,7 +211,27 @@ async function registryScreen(){
  f.onsubmit=e=>{e.preventDefault();const form=new FormData(f);update('live-sweep',{regions:form.getAll('region'),first:form.get('first'),last:form.get('last'),exhaustive:form.has('exhaustive')})};
  bind('sweepresume',()=>update('live-sweep',{resume:true}));
  bind('nationalrun',()=>update('national',{}));
- bind('currentarchive',()=>update('national',{current_only:true}));
+ bind('checkarchive',async()=>{
+  const b=el('checkarchive'),out=el('archivemetadata'),install=el('currentarchive');
+  b.disabled=install.disabled=archiveBusy=true;checkedArchive=null;
+  out.textContent='Перевіряю каталог без завантаження ZIP…';
+  try{
+   const c=await api('archive-check');
+   if(c.demo){out.textContent='У деморежимі архів не завантажується.';return;}
+   const period=p=>p?p.from+' — '+p.to:'період невідомий';
+   const published=(c.version?'Версія '+c.version+' · ':'')+period(c.period);
+   const local=c.installed?' · Локально: '+(c.installed.version?'версія '+c.installed.version+', ':'')+period(c.installed.period):'';
+   checkedArchive=['first','unverified','available'].includes(c.state)?c:null;
+   const intro={current:'Оновлень немає',older:'На порталі старіший період; імпорт не потрібен',first:'Архів готовий до імпорту',unverified:'Період збігається. Версію старого імпорту не зафіксовано',available:'Доступна інша версія архіву'};
+   out.textContent=(intro[c.state]||'')+' · '+published+local;
+  }catch(e){out.textContent=e.message;}finally{b.disabled=archiveBusy=false;await update();}
+ });
+ bind('currentarchive',async()=>{
+  if(!checkedArchive)return;
+  const c=checkedArchive;checkedArchive=null;
+  el('currentarchive').disabled=true;
+  await update('national',{current_only:true,archive_token:c.token});
+ });
  bind('freshchernihiv',()=>update('fresh',{provider:'chernihiv'}));
  update();
 }

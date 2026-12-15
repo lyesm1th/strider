@@ -78,6 +78,21 @@ def national_status(c):
  import math
  return {'last':last,'due':due.isoformat() if due else None,'days_left':max(0,math.ceil((due-due_before).total_seconds()/86400)) if due else 0}
 
+
+def archive_check(c):
+ from edessb import archive_catalog
+ d=archive_catalog()
+ last=national_status(c)['last']
+ installed=None
+ if last:
+  row=c.execute('SELECT stats FROM registry_runs WHERE id=?',(last['run_id'],)).fetchone()
+  st=json.loads(row['stats'] or '{}') if row else {}
+  installed={'period':last['period'],'token':st.get('archive_token'),'version':st.get('archive_version')}
+ state='first' if not installed else ('current' if installed['token']==d['token'] else
+      'older' if installed['period'] and installed['period'].get('to','')>d['period']['to'] else
+      'unverified' if not installed['token'] and installed['period']==d['period'] else 'available')
+ return {'state':state,'installed':installed,**{k:d[k] for k in ('period','version','token')}}
+
 def make_report(c, jid, sha, period, coverage,*,sweep=None,regions=None,area_results=None):
  # Append an immutable baseline or delta; each object appears in one report.
  import gzip
@@ -138,15 +153,21 @@ def registry_iteration(c,cfg):
  try:queue_initial_archive(c,cfg.get('enabled',True) and bool(os.environ.get('STRIDER_ROOT'))
                            and cfg.get('initial_archive',True))
  except sqlite3.Error:c.rollback()
- # Explicit archive imports are independent of availability of the HTML portal.
- # Give the initial archive a turn before a nationwide sweep can monopolize the worker.
+ # A waiting live sweep gets its first network turn before a large archive import.
+ # An independently requested ZIP still gets a turn even when the portal is unavailable.
+ live_first=False
+ try:
+  if c.execute("SELECT 1 FROM live_sweeps WHERE state='queued' LIMIT 1").fetchone():
+   live_first=bool(live_schedule(c,cfg.get('enabled',True)))
+ except (RuntimeError,sqlite3.Error):c.rollback()
  try:registry_tick(c,False)
  except (RuntimeError,sqlite3.Error):c.rollback()
+ if live_first:return True
  try:return live_schedule(c,cfg.get('enabled',True))
  except (RuntimeError,sqlite3.Error):c.rollback();return False
 
 def registry_tick(c,auto,*,history=True):
- from edessb import HISTORY,archive,process
+ from edessb import HISTORY,archive,archive_catalog,process
  with lock('registry:edessb'):
   # Only one worker owns this lock, including across launcher restarts.
   c.execute("UPDATE registry_runs SET state='queued',updated=? WHERE state='running' AND kind='archive'",(now(),));c.commit()
@@ -160,8 +181,11 @@ def registry_tick(c,auto,*,history=True):
     job=c.execute('SELECT * FROM registry_runs WHERE id=?',(cursor.lastrowid,)).fetchone()
   if not job:return
   jid=job['id'];scope=job['regions']
+  pin=json.loads(job['stats'] or '{}').get('requested_archive_token')
+  chosen=None
   def write(state,stats=None,error=None):
-   c.execute('UPDATE registry_runs SET state=?,updated=?,stats=?,error=? WHERE id=?',(state,now(),json.dumps(stats) if stats is not None else None,error,jid));c.commit()
+   stats=(stats or {})|({'requested_archive_token':pin} if pin else {})|({'archive_token':chosen['token'],'archive_version':chosen['version']} if chosen else {})
+   c.execute('UPDATE registry_runs SET state=?,updated=?,stats=?,error=? WHERE id=?',(state,now(),json.dumps(stats),error,jid));c.commit()
   try:
    write('running',{'phase':'Завантаження офіційного архіву'})
    prev_report=c.execute('SELECT * FROM national_reports WHERE run_id=?',(jid,)).fetchone()
@@ -182,20 +206,28 @@ def registry_tick(c,auto,*,history=True):
       c.execute('INSERT INTO registry_snapshots VALUES(?,?)',(scope_key,checksum));c.commit()
      else:checksum=archived[0]
      coverage.append(bounds|{'sha256':checksum})
-   path,sha,period=archive(cache)
+   if pin:
+    chosen=archive_catalog()
+    if chosen['token']!=pin:raise ValueError('Офіційний файл змінився. Перевірте архів знову.')
+   path,sha,period=archive(cache,candidate=chosen) if chosen else archive(cache)
+   if not chosen and path.name=='edessb-current.zip':
+    try:m=json.loads(path.with_suffix('.json').read_text(encoding='utf-8'))
+    except (OSError,ValueError):m={}
+    if isinstance(m,dict) and m.get('sha')==sha and m.get('token'):
+     chosen={'token':m['token'],'version':m.get('version')}
    if period:coverage.append(period|{'sha256':sha})
    old=c.execute('SELECT checksum FROM registry_snapshots WHERE scope=?',(scope,)).fetchone()
    all_regions=c.execute("SELECT checksum FROM registry_snapshots WHERE scope='[]'").fetchone()
    cached=(old and old[0]==sha) or (all_regions and all_regions[0]==sha)
    stats={'cached':True} if cached else process(c,path,tuple(json.loads(scope)),progress=lambda p:write('running',p))
+   if not cached and not stats['matched']:raise ValueError('Поточний архів не містить сумісних записів')
    c.execute('INSERT OR REPLACE INTO registry_snapshots VALUES(?,?)',(scope,sha));c.commit()
    if scope=='[]':
     write('running',{'phase':'Збереження загальноукраїнського звіту'})
-    if not cached and not stats['matched']:raise ValueError('Поточний архів не містить сумісних записів')
     stats['report']=make_report(c,jid,sha,period,coverage)
    write('done',{**stats,'archive_period':period})
-   from edessb_details import requeue_requested
-   try:requeue_requested(c)
+   from edessb_details import reconcile_archived_sweep_issues,requeue_requested
+   try:reconcile_archived_sweep_issues(c);requeue_requested(c)
    except sqlite3.Error:c.rollback()
   except Exception as e:
    c.rollback()

@@ -952,6 +952,13 @@ class Handler(BaseHTTPRequestHandler):
      b=self.body()
      return self.send(202,fresh_request(c,b.get('provider'),b.get('start',''),b.get('end',''),b.get('continue') is True))
     return self.send(200,{name:fresh_status(c,name) for name in ('portal','chernihiv')})
+   if path=='/api/archive-check' and not post:
+    from worker import archive_check
+    from urllib.error import URLError, HTTPError
+    if os.environ.get('STRIDER_DEMO')=='1':return self.send(200,{'demo':True})
+    try:return self.send(200,archive_check(c))
+    except HTTPError as e:raise ValueError('Портал відкритих даних відповів HTTP '+str(e.code)) from e
+    except (URLError,TimeoutError) as e:raise ValueError('Не вдалося перевірити каталог відкритих даних') from e
    if path=='/api/national':
     from worker import national_status
     state=national_status(c)
@@ -960,10 +967,13 @@ class Handler(BaseHTTPRequestHandler):
      b=self.body()
      current_only=b.get('current_only',False)
      if not isinstance(current_only,bool):raise ValueError('Невідомий режим архіву')
+     pin=b.get('archive_token')
+     if pin is not None and (not current_only or not isinstance(pin,str) or not re.fullmatch('[0-9a-f]{64}',pin)):
+      raise ValueError('Спочатку перевірте офіційний архів')
      c.execute('BEGIN IMMEDIATE')
      pending=c.execute("SELECT id FROM registry_runs WHERE kind='archive' AND regions='[]' AND state IN ('queued','running') ORDER BY id DESC LIMIT 1").fetchone()
      if not pending:
-      c.execute("INSERT INTO registry_runs(regions,state,requested,updated,auto) VALUES('[]','queued',?,?,?)",(now(),now(),2 if current_only else 0))
+      c.execute("INSERT INTO registry_runs(regions,state,requested,updated,auto,stats) VALUES('[]','queued',?,?,?,?)",(now(),now(),2 if current_only else 0,json.dumps({'requested_archive_token':pin}) if pin else None))
      c.commit()
     job=c.execute("SELECT * FROM registry_runs WHERE kind='archive' AND regions='[]' ORDER BY id DESC LIMIT 1").fetchone()
     state['job']=dict(job)|{'stats':json.loads(job['stats'] or '{}')} if job else None

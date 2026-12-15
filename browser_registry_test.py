@@ -46,10 +46,20 @@ with tempfile.TemporaryDirectory() as tmp:
             expect(page.locator('#registry')).to_be_visible()
             assert 'feed=portal' in page.url
             page.locator('#registry').click()
+            token='a'*64
+            page.route('**/api/archive-check',lambda route:route.fulfill(json={'state':'first','version':'68','period':{'from':'2026-01-01','to':'2026-11-01'},'installed':None,'token':token}))
+            expect(page.locator('#currentarchive')).to_be_disabled()
+            page.locator('#checkarchive').click()
+            expect(page.locator('#archivemetadata')).to_contain_text('Версія 68')
+            assert page.request.get(base+'/api/national').json()['job'] is None
             page.locator('#currentarchive').click()
             expect(page.locator('#nationalstatus')).to_contain_text('Запит у черзі')
             expect(page.locator('#sweepstatus')).to_contain_text('очікує завершення імпорту архіву')
             assert page.request.get(base+'/api/national').json()['job']['auto']==2
+            assert page.request.get(base+'/api/national').json()['job']['stats']['requested_archive_token']==token
+            page.locator('#yearobjects').click()
+            expect(page.locator('#registry')).to_be_visible()
+            assert 'issued_from=' in page.url and 'issued_to=' in page.url
             assert not errors,errors
             print('PASS: real app sends selected oblasts to live sweep, not archive, and exposes progress')
     finally:
