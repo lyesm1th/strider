@@ -19,6 +19,40 @@ def kyiv_month(value):
 
 def digest(x): return hashlib.sha256(json.dumps(x,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 def norm(x): return ' '.join(unicodedata.normalize('NFKC',str(x or '')).lower().replace('’',"'").replace('ʼ',"'").split())
+PARCEL_RE=re.compile(r'(?<![0-9])[0-9]{10}:[0-9]{2}:[0-9]{3}:[0-9]{4}(?![0-9])')
+
+def strong_project_key(row):
+ # Full name retains phase/building numbers. Parcel, site and legal entity are
+ # independent checks; neither a common address nor proximity is sufficient.
+ title=norm(row.get('title'));region=norm(row.get('region'))
+ parcels=sorted(set(PARCEL_RE.findall(title)))
+ owners=sorted({p['code'] for p in row.get('participants',[])
+                if norm(p.get('role'))=='замовник' and re.fullmatch(r'(?!0{8})[0-9]{8}',p.get('code',''))})
+ if not title or not region or len(parcels)!=1 or not owners or 'lat' not in row or 'lon' not in row:return None
+ a,b=row['lat'],row['lon']
+ if not isinstance(a,(int,float)) or not isinstance(b,(int,float)) or not (44<=a<=53 and 22<=b<=41):return None
+ return digest([title,region,parcels,owners,round(a,4),round(b,4)])
+
+def refresh_project_key(c,oid):
+ keys={strong_project_key(json.loads(r[0])) if r[0] else None
+       for r in c.execute("SELECT v.payload FROM documents d LEFT JOIN versions v ON v.document_id=d.id AND v.hash=d.current_hash WHERE d.object_id=? AND d.source='edessb'",(oid,))}
+ key=next(iter(keys)) if len(keys)==1 else None
+ c.execute('UPDATE objects SET project_key=? WHERE id=? AND project_key IS NOT ?', (key,oid,key))
+
+# Editable records remain independent when multiple variants have working
+# history. Untouched copies use the oldest assigned/edited card as anchor.
+PROJECT_ANCHOR="""(SELECT peer.id FROM objects peer
+ WHERE peer.project_key=o.project_key AND peer.merged_into IS NULL
+ ORDER BY (peer.revision>0 OR peer.project_pinned) DESC,peer.id LIMIT 1)"""
+PROJECT_ID=f"CASE WHEN o.project_key IS NULL OR o.revision>0 OR o.project_pinned THEN o.id ELSE {PROJECT_ANCHOR} END"
+
+def project_members(c,oid):
+ target=c.execute('SELECT project_key,merged_into FROM objects WHERE id=?',(oid,)).fetchone()
+ if not target or not target['project_key'] or target['merged_into']:return [oid]
+ anchor=c.execute(f'SELECT {PROJECT_ANCHOR} FROM objects o WHERE o.id=?',(oid,)).fetchone()[0]
+ if anchor!=oid:return [oid]
+ return [r[0] for r in c.execute('SELECT id FROM objects WHERE project_key=? AND merged_into IS NULL AND ((revision=0 AND NOT project_pinned) OR id=?) ORDER BY id',(target['project_key'],oid))]
+
 def connect(path=None):
  p=Path(path or DB);p.parent.mkdir(parents=True,exist_ok=True);c=sqlite3.connect(p,timeout=30);c.row_factory=sqlite3.Row;c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA journal_mode=WAL');c.create_function('norm',1,norm);c.create_function('kyiv_month',1,kyiv_month);return c
 def init(c):
@@ -60,7 +94,7 @@ def init(c):
  CREATE TABLE IF NOT EXISTS dictionaries(kind TEXT,value TEXT,PRIMARY KEY(kind,value));
  CREATE INDEX IF NOT EXISTS idx_objects_effective_coords ON objects(coalesce(manual_lat,lat),coalesce(manual_lon,lon));CREATE INDEX IF NOT EXISTS idx_objects_address ON objects(address);CREATE INDEX IF NOT EXISTS idx_docs_object ON documents(object_id);CREATE INDEX IF NOT EXISTS idx_objects_queue ON objects(status,owner,next_action);''');
  cols={r[1] for r in c.execute('PRAGMA table_info(objects)')}
- for k,t in [('manual_category','TEXT'),('manual_category_reason','TEXT'),('merged_into','INTEGER REFERENCES objects(id)'),('priority','INTEGER NOT NULL DEFAULT 0'),('added_month','TEXT')]:
+ for k,t in [('manual_category','TEXT'),('manual_category_reason','TEXT'),('merged_into','INTEGER REFERENCES objects(id)'),('priority','INTEGER NOT NULL DEFAULT 0'),('added_month','TEXT'),('project_key','TEXT'),('project_pinned','INTEGER NOT NULL DEFAULT 0')]:
   if k not in cols:c.execute(f'ALTER TABLE objects ADD COLUMN {k} {t}')
  action_cols={r[1] for r in c.execute('PRAGMA table_info(actions)')}
  for k,t in [('title',"TEXT NOT NULL DEFAULT 'Наступна дія'"),('assignee','INTEGER REFERENCES users(id)')]:
@@ -83,7 +117,11 @@ def init(c):
   c.execute("ALTER TABLE registry_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'archive'")
  from edessb_details import fresh_schema,sweep_schema
  fresh_schema(c);sweep_schema(c)
- c.execute('PRAGMA user_version=6');c.commit()
+ c.execute('CREATE INDEX IF NOT EXISTS idx_project_anchor ON objects(project_key,(revision>0 OR project_pinned) DESC,id) WHERE project_key IS NOT NULL AND merged_into IS NULL')
+ if c.execute('PRAGMA user_version').fetchone()[0]<7:
+  candidates=c.execute("SELECT id FROM objects WHERE source='edessb' AND title GLOB '*:*:*:*' AND lat IS NOT NULL AND lon IS NOT NULL")
+  for (oid,) in candidates:refresh_project_key(c,oid)
+ c.execute('PRAGMA user_version=7');c.commit()
 def password(p,salt=None):
  salt=salt or secrets.token_hex(16);return salt+'$'+hashlib.pbkdf2_hmac('sha256',p.encode(),salt.encode(),250000).hex()
 def check_password(p,stored):return hmac.compare_digest(password(p,stored.split('$')[0]),stored)
@@ -179,6 +217,7 @@ def ingest(c,source,rows,checksum='',period='',fail=False):
      c.execute(f'UPDATE objects SET {k}=? WHERE id=?',(x[k],oid));c.execute('INSERT INTO object_fact_state VALUES(?,?,?,?,?) ON CONFLICT(object_id,field) DO UPDATE SET version_id=excluded.version_id,observed=excluded.observed,value=excluded.value',(oid,k,vid,date,v))
     elif not date or not f['observed'] or date==f['observed']:
      c.execute('INSERT INTO conflicts(object_id,document_id,reason,payload) VALUES(?,?,?,?)',(oid,did,'Конфлікт офіційного факту',json.dumps({'field':k,'old':json.loads(f['value']),'new':x[k]},ensure_ascii=False)));stats['conflicts']+=1
+   if source=='edessb' and (PARCEL_RE.search(x.get('title','')) or (obj and obj['project_key'])):refresh_project_key(c,oid)
    c.execute('UPDATE objects SET changed=? WHERE id=?',(now(),oid));audit(c,oid,None,'import',dict(old) if old else {},x)
   if fail:raise RuntimeError('Тестовий обрив')
   status='partial' if bad or stats['conflicts'] else 'success';c.execute('UPDATE imports SET finished=?,status=?,stats=? WHERE id=?',(now(),status,json.dumps(stats),iid));c.commit();return stats|{'status':status}

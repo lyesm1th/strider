@@ -5,13 +5,15 @@ from urllib.parse import urlparse,parse_qs
 from http.cookies import SimpleCookie
 import argparse,traceback,math,core,ssl,threading,ipaddress,time
 ROOT=Path(__file__).resolve().parent
+try: BUSINESS_DIRECTORY=json.loads((ROOT/'static'/'business-contacts.json').read_text(encoding='utf-8'))
+except (OSError,ValueError): BUSINESS_DIRECTORY={}
 
-def query(c,p,user):
+def query(c,p,user,raw=False):
  clauses=['o.merged_into IS NULL'];args=[]
  def add(s,*a):clauses.append(s);args.extend(a)
  def vals(k):return p.get(k,[])
- if not vals('archived'):add('o.archived=0')
- if not vals('status'):add("o.status!='Нецікавий'")
+ if not raw and not vals('archived'):add('o.archived=0')
+ if not raw and not vals('status'):add("o.status!='Нецікавий'")
  for k in ['region','locality','category','work_type','stage','status','consequence','source','owner']:
   expr='coalesce(o.manual_category,o.category)' if k=='category' else 'o.'+k
   v=vals(k)
@@ -58,47 +60,110 @@ def query(c,p,user):
   add('coalesce(o.manual_lat,o.lat) BETWEEN ? AND ? AND coalesce(o.manual_lon,o.lon) BETWEEN ? AND ?',a[0],a[2],a[1],a[3])
  base=' FROM objects o LEFT JOIN users u ON u.id=o.owner WHERE '+(' AND '.join(clauses) or '1=1')
  order={'added':'o.created DESC NULLS LAST','priority':'o.priority DESC,o.created DESC NULLS LAST','issued':'issued DESC NULLS LAST','changed':'o.changed DESC NULLS LAST','next':'o.next_action ASC NULLS LAST','name':'o.title COLLATE NOCASE'}.get((vals('sort') or ['issued'])[0],'issued DESC NULLS LAST')
- select="SELECT o.*,u.name AS owner_name,(SELECT max(issued) FROM documents WHERE object_id=o.id) AS issued,coalesce(o.manual_lat,o.lat) AS map_lat,coalesce(o.manual_lon,o.lon) AS map_lon"
+ select="""SELECT o.*,u.name AS owner_name,
+   CASE WHEN o.project_key IS NULL THEN (SELECT max(issued) FROM documents WHERE object_id=o.id)
+        ELSE (SELECT max(d.issued) FROM documents d WHERE d.object_id=o.id OR
+          (o.id="""+PROJECT_ANCHOR+""" AND d.object_id IN (SELECT peer.id FROM objects peer WHERE peer.project_key=o.project_key
+          AND peer.merged_into IS NULL AND peer.revision=0 AND NOT peer.project_pinned))) END AS issued,
+   coalesce(o.manual_lat,o.lat) AS map_lat,coalesce(o.manual_lon,o.lon) AS map_lon"""
  return base,args,select,order+',o.id'
+
+def project_query(c,p,user):
+ # Match official filters against any permit first. Apply manager/workflow
+ # filters to the displayed card, not to its untouched document-only twins.
+ workflow={'archived','status','exclude_status','owner','exclude_owner','queue','priority','stage','exclude_stage',
+           'start_date_from','start_date_to','next_action_from','next_action_to','no_coords','bbox','sort'}
+ inner={k:v for k,v in p.items() if k not in workflow and k not in ('viewport','cell','after','page','map_view')}
+ outer={k:v for k,v in p.items() if k in workflow}
+ base,args,sel,order=query(c,outer,user)
+ if inner:
+  sql,params,_,_=query(c,inner,user,raw=True)
+  base+=f' AND o.id IN (SELECT DISTINCT {PROJECT_ID} {sql})';args+=params
+ else:
+  base+=f' AND (o.project_key IS NULL OR o.revision>0 OR o.project_pinned OR o.id={PROJECT_ANCHOR})'
+ return base,args,sel,order
 
 MAP_COLS,MAP_ROWS=24,16
 LAT="coalesce(o.manual_lat,o.lat)"
 LON="coalesce(o.manual_lon,o.lon)"
 def map_contractor_flags(c,items):
- # Only the visible cluster page. Never return phone values or take a
- # developer/customer's contact as evidence of a contractor's contact.
+ # Only the visible cluster page; summary flags never expose phone values.
  if not items:return
- slots=','.join('?' for _ in items)
- role="IN ('підрядник','генпідрядник','генпідрядник за документом','генеральний підрядник','підрядна організація','генпідрядна організація')"
- rows=c.execute(f"""WITH docs AS (
-   SELECT id,object_id,current_hash FROM documents WHERE object_id IN ({slots})
- ), identified AS (
-   SELECT d.object_id,co.code FROM docs d
-    JOIN versions v ON v.document_id=d.id AND v.hash=d.current_hash
-    JOIN participants p ON p.document_id=d.id AND p.version_id=v.id
-    JOIN companies co ON co.id=p.company_id WHERE norm(p.role) {role}
-   UNION
-   SELECT d.object_id,json_extract(j.value,'$.code') FROM docs d
-    JOIN public_permit_cards card ON card.document_id=d.id
-    CROSS JOIN json_each(CASE WHEN json_valid(card.payload) THEN card.payload END,'$.companies') j
-    WHERE CASE WHEN j.type='object' THEN norm(json_extract(j.value,'$.role')) END {role}
- )
- SELECT i.object_id, MAX(EXISTS(
-    SELECT 1 FROM companies co JOIN contacts t ON t.company_id=co.id
-    WHERE co.code=i.code AND t.kind='phone' AND length(trim(t.value))>0
- )) AS phone FROM identified i
- WHERE length(i.code)=8 AND i.code NOT GLOB '*[^0-9]*' GROUP BY i.object_id""",tuple(x['id'] for x in items))
- found={x['object_id']:bool(x['phone']) for x in rows}
+ def key(value):
+  value=norm(value)
+  return ('contractor' if value in CONTRACTOR_ROLES else 'customer' if value in ('замовник','забудовник') else None)
  for x in items:
-  x['contractor_code']=x['id'] in found
-  x['contractor_phone']=found.get(x['id'],False)
+  members=project_members(c,x['id'])
+  parties=object_parties(c,members)
+  codes={r['id'] for r in parties if r.get('id')}
+  known=contact_rows(c,codes,phone_only=True)
+  public=business_directory_rows(parties,[])
+  known.update(r['company_id'] for r in public if r['kind']=='phone')
+  for category in ('contractor','customer'):
+   roles=[r for r in parties if key(r['role'])==category]
+   x[category+'_code']=any(re.fullmatch('[0-9]{8}',r.get('code') or '') for r in roles)
+   x[category+'_phone']=any(r['id'] in known for r in roles)
+  x['document_cards']=len(members)
+
+CONTRACTOR_ROLES={'підрядник','генпідрядник','генпідрядник за документом','генеральний підрядник','підрядна організація','генпідрядна організація','субпідрядник'}
+ORGANIZATION_ROLES={'Замовник','Забудовник','Підрядник','Генпідрядник','Генпідрядник за документом','Субпідрядник','Проєктна організація','Технічна інвентаризація'}
+
+def object_parties(c,members):
+ slots=','.join('?' for _ in members)
+ groups={}
+ canonical_roles={'генпідрядник за документом':'генпідрядник','генеральний підрядник':'генпідрядник'}
+ def record(row):
+  role=norm(row['role'])
+  k=(row.get('code') or norm(row['name']),canonical_roles.get(role,role))
+  if k not in groups:groups[k]=row
+  elif row.get('role_url') and not groups[k].get('role_url'):groups[k].update(role_url=row['role_url'],document_number=row['document_number'],role=row['role'])
+ for r in c.execute(f"""SELECT DISTINCT p.name,p.role,co.code,co.id
+   FROM documents d JOIN versions v ON v.document_id=d.id AND v.hash=d.current_hash
+   JOIN participants p ON p.document_id=d.id AND p.version_id=v.id LEFT JOIN companies co ON co.id=p.company_id
+   WHERE d.object_id IN ({slots})""",members):record(dict(r))
+ for r in c.execute(f"""SELECT card.payload,d.number,d.current_hash
+   FROM documents d JOIN public_permit_cards card ON card.document_id=d.id
+   WHERE d.object_id IN ({slots}) ORDER BY d.issued DESC,d.id DESC""",members):
+  try:x=json.loads(r['payload'])
+  except (ValueError,TypeError):continue
+  if not isinstance(x,dict) or ('_hash' in x and x['_hash']!=r['current_hash']):continue
+  for p in x.get('companies',[]):
+   if not isinstance(p,dict) or p.get('role') not in ORGANIZATION_ROLES or not re.fullmatch('[0-9]{8}',p.get('code') or ''):continue
+   match=c.execute('SELECT id,name FROM companies WHERE code=?',(p['code'],)).fetchone()
+   name=p.get('name') or (match['name'] if match else '')
+   record({'name':name,'role':p['role'],'code':p['code'],'id':match['id'] if match else None,
+           'role_url':x.get('url'),'document_number':r['number']})
+ return list(groups.values())
+
+def contact_rows(c,codes,phone_only=False):
+ codes=list(codes)
+ if not codes:return [] if not phone_only else set()
+ cond=" AND kind='phone' AND length(trim(value))>0 AND coalesce(state,'') NOT IN ('Потребує звірки','Не знайдено')" if phone_only else ''
+ result=[dict(r) for r in c.execute('SELECT * FROM contacts WHERE company_id IN ('+','.join('?' for _ in codes)+')'+cond,codes)]
+ return {r['company_id'] for r in result} if phone_only else result
+
+def business_directory_rows(parties,existing):
+ # Reviewed official company pages, keyed by the exact legal identifier.
+ # Do not replace a contact already maintained locally.
+ out=[];seen={(r['company_id'],r['kind']) for r in existing}
+ for p in parties:
+  if p.get('id') is None:continue
+  item=BUSINESS_DIRECTORY.get(p.get('code'),{})
+  url=item.get('source')
+  if not url:continue
+  for kind,value in [('phone',item.get('phone')),('email',item.get('email')),('website',url)]:
+   k=(p['id'],kind)
+   if value and k not in seen:
+    out.append({'company_id':p['id'],'kind':kind,'value':value,'url':url,'checked':item['checked'],'state':'Офіційний сайт компанії'})
+    seen.add(k)
+ return out
 
 def map_results(c,p,user):
  try:s,w,n,e=map(float,(p.get('viewport') or [''])[0].split(','))
  except ValueError:raise ValueError('Невірні межі карти')
  if not all(map(math.isfinite,(s,w,n,e))) or not (-90<=s<n<=90 and -180<=w<e<=180) or n-s<1e-7 or e-w<1e-7:
   raise ValueError('Невірні межі карти')
- base,a,_,_=query(c,p,user)
+ base,a,_,_=project_query(c,p,user)
  # Inclusive outer boundaries; max-edge points belong to the last cell.
  cte=f"""WITH visible AS (
    SELECT o.id,o.title,o.status,o.priority,o.owner,coalesce(nullif(o.manual_category,''),o.category) AS category,{LAT} AS lat,{LON} AS lon,
@@ -129,10 +194,20 @@ def obj_detail(c,oid):
  o=c.execute('SELECT o.*,u.name owner_name FROM objects o LEFT JOIN users u ON u.id=o.owner WHERE o.id=?',(oid,)).fetchone()
  if not o:raise LookupError('Об’єкт не знайдено')
  out=dict(o);out['category_effective']=o['manual_category'] or o['category']
- for k,sql in {'documents':'SELECT * FROM documents WHERE object_id=?','versions':'SELECT v.*,d.number FROM versions v JOIN documents d ON d.id=v.document_id WHERE d.object_id=? ORDER BY v.received DESC','notes':'SELECT n.*,u.name author_name FROM notes n LEFT JOIN users u ON u.id=n.author WHERE object_id=? ORDER BY n.id DESC','actions':'SELECT a.*,u.name assignee_name FROM actions a LEFT JOIN users u ON u.id=a.assignee WHERE a.object_id=? ORDER BY a.closed IS NOT NULL,a.due,a.id','companies':'SELECT DISTINCT p.name,p.role,co.code,co.id FROM participants p JOIN documents d ON d.id=p.document_id LEFT JOIN companies co ON co.id=p.company_id WHERE d.object_id=?','contacts':'SELECT DISTINCT t.* FROM contacts t JOIN participants p ON p.company_id=t.company_id JOIN documents d ON d.id=p.document_id WHERE d.object_id=?','audit':'SELECT id,at,kind,actor FROM audit WHERE object_id=? ORDER BY id DESC'}.items():out[k]=[dict(r) for r in c.execute(sql,(oid,))]
+ members=project_members(c,oid)
+ slots=','.join('?' for _ in members)
+ out['documents']=[dict(r) for r in c.execute(f'SELECT * FROM documents WHERE object_id IN ({slots}) ORDER BY issued DESC,id',members)]
+ out['versions']=[dict(r) for r in c.execute(f'SELECT v.*,d.number FROM versions v JOIN documents d ON d.id=v.document_id WHERE d.object_id IN ({slots}) ORDER BY v.received DESC,v.id DESC',members)]
+ out['related_cards']=members
+ out['companies']=object_parties(c,members)
+ out['contacts']=contact_rows(c,{x['id'] for x in out['companies'] if x['id']})
+ out['contacts']+=business_directory_rows(out['companies'],out['contacts'])
+ for k,sql in {'notes':'SELECT n.*,u.name author_name FROM notes n LEFT JOIN users u ON u.id=n.author WHERE object_id=? ORDER BY n.id DESC','actions':'SELECT a.*,u.name assignee_name FROM actions a LEFT JOIN users u ON u.id=a.assignee WHERE object_id=? ORDER BY a.closed IS NOT NULL,a.due,a.id','audit':'SELECT id,at,kind,actor FROM audit WHERE object_id=? ORDER BY id DESC'}.items():
+  out[k]=[dict(r) for r in c.execute(sql,(oid,))]
  out['note_versions']=[dict(r) for r in c.execute('SELECT v.* FROM note_versions v JOIN notes n ON n.id=v.note_id WHERE n.object_id=? ORDER BY v.id DESC',(oid,))]
- out['contact_jobs']=[dict(r) for r in c.execute('SELECT DISTINCT j.* FROM contact_jobs j JOIN participants p ON p.company_id=j.company_id JOIN documents d ON d.id=p.document_id WHERE d.object_id=?',(oid,))]
- out['company_checks']=[dict(r) for r in c.execute('SELECT DISTINCT j.* FROM company_checks j JOIN participants p ON p.company_id=j.company_id JOIN documents d ON d.id=p.document_id WHERE d.object_id=?',(oid,))]
+ ids=list({x['id'] for x in out['companies'] if x['id']})
+ for k in ('contact_jobs','company_checks'):
+  out[k]=[dict(r) for r in c.execute('SELECT * FROM '+k+' WHERE company_id IN ('+','.join('?' for _ in ids)+') ORDER BY checked',ids)] if ids else []
  return out
 
 def update(c,oid,u,b):
@@ -272,6 +347,18 @@ def object_media_path():
  db=core.DB
  return (db.parent.parent if db.parent.name=='database' else db.parent)/'media.sqlite3'
 
+def keep_media_cards(c):
+ # Old photos live in a separate database; index ownership before hiding any
+ # clean duplicate. No image bytes or notes are migrated.
+ p=object_media_path()
+ if not p.exists():return
+ from contextlib import closing
+ with closing(sqlite3.connect(p.resolve().as_uri()+'?mode=ro',uri=True)) as media:
+  if not media.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='photos'").fetchone():return
+  c.executemany('UPDATE objects SET project_pinned=1 WHERE id=? AND source=? AND official_id=? AND NOT project_pinned',
+                media.execute('SELECT DISTINCT oid,source,official_id FROM photos'))
+  c.commit()
+
 def object_photos(c,u,oid):
  o=c.execute('SELECT source,official_id,owner,archived,merged_into,status FROM objects WHERE id=?',(oid,)).fetchone()
  if not o or o['merged_into']:raise LookupError('Об’єкт не знайдено')
@@ -317,6 +404,7 @@ def photo_request(handler,c,u,post,oid,photo_id):
    if media.execute('SELECT count(*) FROM photos WHERE '+where,key).fetchone()[0]>=PHOTO_COUNT:raise ValueError('До 12 фото на об’єкт')
    if media.execute('SELECT coalesce(sum(bytes),0) FROM photos').fetchone()[0]+len(image)>PHOTO_TOTAL:raise ValueError('Сховище фото заповнено (256 МіБ)')
    fid=secrets.token_hex(16)
+   c.execute('UPDATE objects SET project_pinned=1 WHERE id=? AND NOT project_pinned',(oid,));c.commit()
    media.execute('INSERT INTO photos VALUES(?,?,?,?,?,?,?,?)',(fid,*key,u['id'],now(),len(image),image));media.commit()
    return handler.send(201,{'id':fid})
   if post:
@@ -762,7 +850,7 @@ class Handler(BaseHTTPRequestHandler):
     return self.send(200,dict(r)|{'stats':json.loads(r['stats'] or '{}')} if r else {})
    if path=='/api/map' and not post:return self.send(200,map_results(c,qs,u))
    if path in ('/api/objects','/api/export') and not post:
-    base,a,sel,order=query(c,qs,u)
+    base,a,sel,order=project_query(c,qs,u)
     if path.endswith('export'):
      f=io.StringIO();w=csv.writer(f);w.writerow(['ID','Назва','Адреса','Регіон','Опрацювання','Стадія','Дата дозволу','Наступна дія']);
      for r in c.execute(sel+base+' ORDER BY '+order,a):w.writerow([(' '+str(r[k]) if str(r[k] or '').startswith(('=','+','-','@')) else r[k]) for k in ('id','title','address','region','status','stage','issued','next_action')])
@@ -777,17 +865,20 @@ class Handler(BaseHTTPRequestHandler):
     ident=int(path.rsplit('/',1)[1])
     d=c.execute("SELECT * FROM documents WHERE id=? AND source='edessb'",(ident,)).fetchone()
     if not d:return self.send(404,{'error':'Документ ЄДЕССБ не знайдено'})
-    from edessb_details import search_url, fetch as fetch_card
+    from edessb_details import search_url, fetch as fetch_card, store_permit_result
     h=c.execute('SELECT * FROM public_permit_cards WHERE document_id=?',(ident,)).fetchone()
-    if h and (not post or (dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(h['checked'])).total_seconds()<86400):
-     return self.send(200,json.loads(h['payload'])|{'checked':h['checked']})
+    cached=json.loads(h['payload']) if h else {}
+    if h and cached.get('_format')==2 and cached.get('_hash')==d['current_hash'] and (not post or (dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(h['checked'])).total_seconds()<86400):
+     return self.send(200,cached|{'checked':h['checked']})
     if not post:return self.send(200,{'search':search_url(d['number'])})
-    ps=[dict(x) for x in c.execute('SELECT DISTINCT p.name,p.role,co.code FROM participants p JOIN companies co ON co.id=p.company_id WHERE p.document_id=?',(ident,))]
-    try:x=fetch_card(d['number'],ps)
+    ps=[dict(x) for x in c.execute('SELECT DISTINCT p.name,p.role,co.code FROM participants p JOIN companies co ON co.id=p.company_id JOIN versions v ON v.id=p.version_id WHERE p.document_id=? AND v.hash=?',(ident,d['current_hash']))]
+    try:
+     x=fetch_card(d['number'],ps);t=now()
+     with c:store_permit_result(c,d,x,ps,t)
     except (OSError,ValueError) as e:return self.send(502,{'error':str(e) if isinstance(e,ValueError) else 'Портал ЄДЕССБ тимчасово не відповідає'})
-    t=now()
-    c.execute('INSERT OR REPLACE INTO public_permit_cards VALUES(?,?,?)',(ident,t,json.dumps(x,ensure_ascii=False)));c.commit()
-    return self.send(200,x|{'checked':t})
+    cached=c.execute('SELECT payload,checked FROM public_permit_cards WHERE document_id=?',(ident,)).fetchone()
+    if not cached:return self.send(409,{'error':'Документ оновився. Повторіть перевірку.'})
+    return self.send(200,json.loads(cached['payload'])|{'checked':cached['checked']})
    photo_path=re.fullmatch(r'/api/object-photos/([1-9][0-9]{0,17})(?:/([a-f0-9]{32}))?',path)
    if photo_path:
     return photo_request(self,c,u,post,int(photo_path[1]),photo_path[2])
@@ -817,6 +908,11 @@ class Handler(BaseHTTPRequestHandler):
       value=str(b.get(kind,'')).strip()
       if value:
        if not urlparse(url).scheme in ('http','https'):raise ValueError('Контакт потребує джерела')
+       if kind=='phone':
+        from edessb_details import _business_phones
+        phones=_business_phones(value)
+        if len(phones)!=1:raise ValueError('Вкажіть один коректний український робочий номер')
+        value=phones[0]
        if kind=='email' and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',value):raise ValueError('Некоректний email')
        if kind=='website' and urlparse(value).scheme not in ('http','https'):raise ValueError('Некоректний сайт')
        c.execute('INSERT INTO contacts(company_id,kind,value,url,checked,state) VALUES(?,?,?,?,?,?) ON CONFLICT(company_id,kind,value) DO UPDATE SET url=excluded.url,checked=excluded.checked,state=excluded.state',(cid,kind,value[:300],url[:1000],now(),state))
@@ -863,7 +959,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
  parser=argparse.ArgumentParser();parser.add_argument('--port',type=int,default=8765);parser.add_argument('--demo',action='store_true');parser.add_argument('--init-user',nargs=2,metavar=('NAME','ROLE'));parser.add_argument('--team-ip');parser.add_argument('--team-port',type=int,default=8766);parser.add_argument('--team-cert');parser.add_argument('--team-key');a=parser.parse_args()
  if a.demo:os.environ['STRIDER_DEMO']='1';core.DB=Path(os.environ.get('STRIDER_DEMO_DB','data/demo.sqlite3'));os.environ['STRIDER_DB']=str(core.DB)
- c=connect();init(c)
+ c=connect();init(c);keep_media_cards(c)
+ c.execute("UPDATE objects SET project_pinned=1 WHERE id IN (SELECT oid FROM crm_handoffs) AND NOT project_pinned");c.commit()
  if a.init_user:
   import getpass
   name,role=a.init_user

@@ -57,47 +57,55 @@ class Tables(HTMLParser):
         if tag=='tr' and self.row is not None:
             self.tables[self.section].append(self.row);self.row=None
 
+def _business_phones(value):
+    # Do not accept embedded fragments of longer numbers.
+    phones=set()
+    for part in re.findall(r'(?<![0-9])(?:\+?38[\s.()–-]*)?\(?0[0-9]{2}\)?[\s.–-]*[0-9]{3}[\s.–-]*[0-9]{2}[\s.–-]*[0-9]{2}(?![0-9])',value):
+        d=re.sub(r'\D','',part)
+        if len(d)==10:d='38'+d
+        if len(d)==12:phones.add('+'+d)
+    return sorted(phones)
+
 def extract(number,markup,participants):
     p=Tables();p.feed(markup)
     if number not in {text(h) for h in p.h}:raise ValueError('Портал повернув картку іншого документа')
     def key(s):return text(s).casefold().translate(str.maketrans('«»“”','""""'))
-    by_name={key(x['name']):x for x in participants if x['role']=='Замовник' and x['code']}
-    rows=[];people=[]
-    for row in p.tables['applicants_info']:
-        if len(row)<2 or not row[0] or row[0]=='Назва':continue
-        name,contact=row[:2];m=by_name.get(key(name))
-        # Portal exposes phones for legal entities; never use private individual rows.
-        if not m:continue
-        phones=[]
-        for phone in re.findall(r'(?:\+?38[\s.-]*)?\(?0[0-9]{2}\)?[\s.-]*[0-9]{3}[\s.-]*[0-9]{2}[\s.-]*[0-9]{2}',contact):
-            d=re.sub(r'\D','',phone)
-            if len(d)==10:d='38'+d
-            if len(d)==12:phones.append('+'+d)
-        mails=re.findall(r'[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}',contact,flags=re.I)
-        rows.append({'name':name,'code':m['code'],'role':'Замовник','phones':list(dict.fromkeys(phones)),'emails':list(dict.fromkeys(mails))})
-    for row in p.tables['general_contractor']:
-        if len(row)<3:continue
-        m=re.fullmatch(r'(.+?)\s*\(([0-9]{8})\)',row[2])
-        if m:rows.append({'name':m[1],'code':m[2],'role':'Генпідрядник','phones':[],'emails':[]})
-    for row in p.tables['responsible_for_work']:
-        if len(row)>=2 and row[0] and row[1] and row[0]!='Посада' and 'персональн' not in row[1].lower():
-            people.append({'name':row[1],'role':row[0]})
-    return {'companies':rows,'people':people}
+    by_name={}
+    for x in participants:
+        if x['role']=='Замовник' and x['code']:by_name.setdefault(key(x['name']),set()).add(x['code'])
+    rows=[]
+    for section,role in [('applicants_info','Замовник'),('general_contractor','Генпідрядник'),('subcontractors','Субпідрядник')]:
+        table=p.tables[section]
+        if not table:continue
+        headers=[key(v) for v in table[0]]
+        names={'Замовник':{'назва','організація'},'Генпідрядник':{'організація генеральний підрядник','генеральний підрядник'},'Субпідрядник':{'субпідрядник'}}
+        field=next((i for i,h in enumerate(headers) if h in names[role]),None)
+        org_contact=next((i for i,h in enumerate(headers) if h in ('контакти','контакти організації','телефон організації','контактний телефон організації')),None)
+        code_field=next((i for i,h in enumerate(headers) if h in ('єдрпоу','код єдрпоу')),None)
+        if field is None:continue
+        for row in table[1:]:
+            if len(row)<=field:continue
+            name=row[field]
+            if not name:continue
+            m=re.fullmatch(r'(.+?)\s*\(([0-9]{8})\)',name)
+            code=''
+            if m:name,code=m.groups()
+            elif code_field is not None and len(row)>code_field:code=row[code_field]
+            if not code and role=='Замовник':
+                candidates=by_name.get(key(name),set())
+                if len(candidates)==1:code=next(iter(candidates))
+            if not re.fullmatch(r'(?!0{8})[0-9]{8}',code):continue
+            # Applicant email often names an individual. Staff and foreman
+            # cells are never used as company contact sources.
+            phone_cell=row[org_contact] if org_contact is not None and len(row)>org_contact else ''
+            phones=_business_phones(phone_cell)
+            rows.append({'name':name,'code':code,'role':role,'phones':phones,'emails':[],
+                         'proof':'exact_document_role' if m or code_field is not None else 'matched_archive_name'})
+    return {'companies':rows,'people':[]}
 
 def fetch(number,participants):
-    class Redirect(HTTPRedirectHandler):
-        def redirect_request(self,req,fp,code,msg,headers,newurl):
-            p=urlsplit(newurl)
-            if p.scheme!='https' or p.netloc!='e-construction.gov.ua':raise ValueError('Неочікуване перенаправлення реєстру')
-            return super().redirect_request(req,fp,code,msg,headers,newurl)
-    opener=build_opener(Redirect)
-    def page(url):
-        with opener.open(Request(url,headers={'User-Agent':'Strider/0.3.4 (public permit lookup)'}),timeout=20) as r:
-            raw=r.read(3*1024**2+1)
-            if len(raw)>3*1024**2:raise ValueError('Відповідь порталу завелика')
-            return raw.decode('utf-8')
-    url=search_url(number)
-    x=Links(number);x.feed(page(url))
+    def page(url):return open_public(url,{'e-construction.gov.ua'},limit=3*1024**2)
+    x=Links(number);x.feed(page(search_url(number)))
     if not x.single:raise ValueError('Портал не повернув однозначну публічну картку')
     return extract(number,page(x.single),participants)|{'url':x.single}
 
@@ -108,7 +116,7 @@ from urllib.error import HTTPError,URLError
 from core import now,today
 from edessb import REGIONS
 
-ROLES = ('Замовник', 'Забудовник', 'Підрядник', 'Генпідрядник', 'Генпідрядник за документом')
+ROLES = ('Замовник', 'Забудовник', 'Підрядник', 'Генпідрядник', 'Генпідрядник за документом', 'Субпідрядник')
 PHONE = re.compile(r'\+380[0-9]{9}')
 CODE = re.compile(r'[0-9]{8}')
 TERMINAL = ('done','no_phone','no_card','failed')
@@ -169,9 +177,6 @@ def enqueue_regions(c, regions):
              FROM objects o INDEXED BY idx_objects_region CROSS JOIN documents d ON d.object_id=o.id
              WHERE {_scope(regions)} AND o.archived=0 AND o.merged_into IS NULL
              AND d.source='edessb' AND valid_regional_permit(d.number)
-             AND EXISTS(SELECT 1 FROM participants p JOIN versions v ON v.id=p.version_id
-                WHERE p.document_id=d.id AND v.hash=d.current_hash AND p.company_id IS NOT NULL
-                AND p.role IN ('Замовник','Забудовник','Підрядник','Генпідрядник','Генпідрядник за документом'))
              ON CONFLICT(number) DO UPDATE SET document_id=excluded.document_id,version=excluded.version,
                 state='queued',due=excluded.due,attempts=0,phones=0,error=NULL
              WHERE regional_lookups.version<>excluded.version AND regional_lookups.state<>'running'
@@ -183,6 +188,32 @@ def enqueue_regions(c, regions):
 def _pause(c, stamp):
     c.execute('INSERT INTO regional_lookup_clock VALUES(1,?) ON CONFLICT(id) DO UPDATE SET due=max(due,excluded.due)',(stamp,))
 
+
+def store_permit_result(c,doc,result,parties,stamp):
+    url=urlsplit(result.get('url',''))
+    if url.scheme!='https' or url.netloc!='e-construction.gov.ua' or not DETAIL.fullmatch(url.path) or url.query or url.fragment:
+        raise ValueError('Не підтверджено адресу картки')
+    # If a refresh changed the document during lookup, discard the old result.
+    current=c.execute('SELECT current_hash FROM documents WHERE id=?',(doc['id'],)).fetchone()
+    if not current or current[0]!=doc['current_hash']:return 0
+    known={(p['code'],p['role']) for p in parties}
+    allowed=[];phones=set()
+    for p in result['companies']:
+        code=p.get('code') or '';role=p.get('role');name=str(p.get('name') or '').strip()
+        if not CODE.fullmatch(code) or code=='00000000' or role not in ROLES:continue
+        if p.get('proof')!='exact_document_role' and (code,role) not in known:continue
+        if name:c.execute('INSERT OR IGNORE INTO companies(code,name) VALUES(?,?)',(code,name))
+        co=c.execute('SELECT id,name FROM companies WHERE code=?',(code,)).fetchone()
+        if not co:continue
+        allowed.append({'code':code,'role':role,'name':name or co['name'],'phones':[],'emails':[]})
+        phones.update((co['id'],v) for v in p.get('phones',()) if isinstance(v,str) and PHONE.fullmatch(v))
+    for company_id,phone in sorted(phones):
+        c.execute("""INSERT OR IGNORE INTO contacts(company_id,kind,value,url,checked,state)
+                   VALUES(?,'phone',?,?,?,'Публічний контакт з картки ЄДЕССБ')""",
+                  (company_id,phone,result['url'],stamp))
+    c.execute('INSERT OR REPLACE INTO public_permit_cards VALUES(?,?,?)',(doc['id'],stamp,
+              json.dumps({'companies':allowed,'url':result['url'],'_hash':doc['current_hash'],'_format':2},ensure_ascii=False)))
+    return len(phones)
 
 def regional_tick(c):
     """Call serially under the worker lock; processes at most one permit."""
@@ -201,22 +232,11 @@ def regional_tick(c):
               JOIN versions v ON v.id=p.version_id JOIN documents d ON d.id=p.document_id
               WHERE p.document_id=? AND v.hash=d.current_hash"""
     parties=[dict(r) for r in c.execute(current,(job['document_id'],)) if r['role'] in ROLES and CODE.fullmatch(r['code'] or '')]
-    if not parties:
-        with c:
-            c.execute("UPDATE regional_lookups SET state='no_phone',due=?,error=NULL WHERE number=?",(stamp,job['number']))
-        return True
-    known={p['code']:p['id'] for p in parties}
-    state,error,delay,phones='no_phone',None,MIN_SECONDS,set()
+    state,error,delay,phones='no_phone',None,MIN_SECONDS,0
     try:
         result=fetch(job['number'],parties)
-        url=urlsplit(result['url'])
-        if url.scheme!='https' or url.netloc!='e-construction.gov.ua' or not DETAIL.fullmatch(url.path) or url.query:
-            raise ValueError('Не підтверджено адресу картки')
-        for company in result['companies']:
-            company_id=known.get(company.get('code'))
-            if company_id is not None and company.get('role') in ROLES:
-                for phone in company.get('phones',()):
-                    if PHONE.fullmatch(phone):phones.add((company_id,phone))
+        with c:
+            phones=store_permit_result(c,{'id':job['document_id'],'current_hash':job['version'] or None},result,parties,now())
         if phones:state='done'
     except ValueError:
         state,error='no_card','Не підтверджено публічну картку'
@@ -227,13 +247,9 @@ def regional_tick(c):
         error=('Портал обмежив запити' if blocked else 'Портал тимчасово не відповідає')
     finished=now()
     with c:
-        for company_id,phone in sorted(phones):
-            c.execute("""INSERT OR IGNORE INTO contacts(company_id,kind,value,url,checked,state)
-                       VALUES(?,'phone',?,?,?,'Публічний контакт з картки ЄДЕССБ')""",
-                      (company_id,phone,result['url'],finished))
         _pause(c,_after(finished,delay))
         c.execute('UPDATE regional_lookups SET state=?,due=?,phones=?,error=? WHERE number=?',
-                  (state,_after(finished,delay if state=='queued' else 0),len(phones),error,job['number']))
+                  (state,_after(finished,delay if state=='queued' else 0),phones,error,job['number']))
     return True
 
 
