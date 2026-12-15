@@ -839,14 +839,26 @@ function bindObjectContactSearch(host,o){
  const stop=()=>!panel.isConnected||detail?.id!==o.id;
  function render(result){
   let msg='';
-  if(!result.total)msg='Документів ЄДЕССБ немає. Спробуйте додаткові джерела нижче.';
-  else if(result.waiting_for_portal)msg='ЄДЕССБ тимчасово обмежила запити. Пошук відновиться автоматично.';
-  else if(result.pending)msg=`Перевірено ${result.checked} із ${result.total}. Ще в черзі: ${result.pending}.`;
+  if(!result.total&&!result.companies_pending)msg='Документів ЄДЕССБ немає. Спробуйте додаткові джерела нижче.';
+  else if(result.pending||result.companies_pending){
+   const when=result.retry_at?new Date(result.retry_at).toLocaleString('uk-UA'):'';
+   if(result.waiting_for_portal)msg='ЄДЕССБ тимчасово обмежила запити.'+(when?' Наступна спроба не раніше '+when+'.':'');
+   else if(result.worker_state==='unavailable')msg='Запит збережено, але фоновий пошук не відповідає. Якщо він не відновиться, перезапустіть Strider із лаунчера.';
+   else if(result.worker_state==='delayed')msg=result.worker_phase==='registry'?'Реєстр ще обробляє попередню операцію. Запит збережено у пріоритетній черзі.':'Попередній запит ще виконується. Запит збережено.';
+   else if(result.running)msg=`Відкриваємо картку ЄДЕССБ. Перевірено ${result.checked} із ${result.total}.`;
+   else if(when)msg='Запит у черзі. Наступна спроба не раніше '+when+'.';
+   else msg=`Перевірено ${result.checked} із ${result.total}. У черзі: ${result.pending}.`;
+  }
   else if(result.failed)msg=`Перевірено ${result.checked} із ${result.total}. Частину карток портал не відкрив.`;
   else if(result.unsearched)msg='Можна перевірити документи цього об’єкта, не запускаючи пошук по області.';
   else msg=`Перевірено документів: ${result.checked}. Доступні контакти показано нижче.`;
-  if(result.companies_pending)msg+=` Компаній у черзі: ${result.companies_pending}.`;
-  status.textContent=msg;btn.disabled=!!(result.pending||result.companies_pending)||(!result.total&&!o.companies.some(x=>x.id))||!!o.archived;
+  if(result.companies_pending){
+   if(!result.pending&&result.worker_state==='unavailable')msg='Запит збережено, але фоновий пошук не відповідає. Якщо він не відновиться, перезапустіть Strider із лаунчера.';
+   else if(!result.pending&&result.worker_state==='delayed')msg='Попередня операція ще виконується. Запит збережено.';
+   msg+=` Компаній у черзі: ${result.companies_pending}.`;
+  }
+  status.textContent=msg;btn.textContent=result.targeted||result.companies_pending?'Перевірити стан пошуку':'Знайти, до кого звернутися';
+  btn.disabled=(!result.total&&!o.companies.some(x=>x.id))||!!o.archived;
   if(result.bitrix)host.querySelectorAll('[data-company-crm]').forEach(x=>x.hidden=false);
   municipal.innerHTML=result.municipal?.length?'<h3>Знайдені місцеві матеріали</h3>'+result.municipal.map(x=>
    `<div class="note">${E(x.source==='ovd'?'Оцінка впливу на довкілля':'Містобудівні умови')}${x.number?' · '+E(x.number):''}${x.name?`<div>${E(x.role)}: ${E(x.name)}${x.code?' · ЄДРПОУ '+E(x.code):''}</div>`:''}<a href="${E(safeURL(x.url))}" target="_blank" rel="noopener noreferrer">Відкрити джерело</a></div>`).join(''):'';
@@ -870,7 +882,7 @@ function bindObjectContactSearch(host,o){
    if((result.pending||result.companies_pending)&&++polled<=120)setTimeout(()=>check(id),result.waiting_for_portal?15000:4000);
   }catch(e){if(!stop()&&id===generation){status.textContent=e.message;btn.disabled=false}}
  }
- btn.onclick=()=>{btn.disabled=true;status.textContent='Ставимо документи в чергу…';polled=0;check(++generation,true)};
+ btn.onclick=()=>{const start=btn.textContent!=='Перевірити стан пошуку';btn.disabled=true;status.textContent=start?'Ставимо документи в чергу…':'Перевіряємо стан пошуку…';polled=0;check(++generation,start)};
  if(!me.demo)check(++generation);
  host.querySelectorAll('[data-company-crm]').forEach(button=>button.onclick=async()=>{
   const output=button.parentElement.querySelector('[data-crm-result]');

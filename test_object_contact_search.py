@@ -37,6 +37,27 @@ class ObjectContactSearch(unittest.TestCase):
         self.assertEqual(object_contact_lookup(self.c,[2],True)['checked'],1)
         self.assertEqual(len(obj_detail(self.c,2)['companies']),1)
         self.assertEqual(obj_detail(self.c,2)['contacts'][0]['value'],'+380322377204')
+    def test_promote_preserves_due_and_attempts(self):
+        from edessb_details import contact_worker_status
+        from worker import worker_config
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        enqueue_regions(self.c,['Львівська'])
+        due=_after(now(),600)
+        self.c.execute('UPDATE regional_lookups SET due=?,attempts=1 WHERE number=?',(due,NUM))
+        self.c.commit()
+        d=object_contact_lookup(self.c,[1],True)
+        self.assertEqual((d['pending'],d['targeted'],d['retry_at'],d['worker_state']),(1,1,due,'unavailable'))
+        self.assertEqual(self.c.execute('SELECT attempts FROM regional_lookups WHERE number=?',(NUM,)).fetchone()[0],1)
+        contact_worker_status(self.c,_after(now(),-100),'registry')
+        self.assertEqual(object_contact_lookup(self.c,[1])['worker_state'],'delayed')
+        with patch('edessb_details.fetch') as fetch:
+            self.assertFalse(regional_tick(self.c,target_only=True))
+            fetch.assert_not_called()
+        with TemporaryDirectory() as td:
+            cfg=Path(td)/'invalid.json';cfg.write_text('{broken')
+            self.assertEqual(worker_config(cfg),{'edessb_registry':{'enabled':False}})
+
     def test_local_sources_exact_object_not_nearby(self):
         self.add('municipal-muo','rr1','Львівська, Львів, вул. Зелена, 9','Замовник за МУО','https://city-adm.lviv.ua/info')
         self.add('municipal-muo','rr2','Львівська, Львів, вул. Зелена, 10','Замовник за МУО','https://city-adm.lviv.ua/info')

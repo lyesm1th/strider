@@ -190,7 +190,7 @@ OBJECT_CONTACT_LIMIT=24
 
 def object_contact_documents(c,members):
     slots=','.join('?' for _ in members)
-    return [r for r in c.execute(f"""SELECT d.id,d.number,d.current_hash,d.issued,j.state,j.due,card.checked,card.payload
+    return [r for r in c.execute(f"""SELECT d.id,d.number,d.current_hash,d.issued,j.state,j.due,card.checked,card.payload, EXISTS(SELECT 1 FROM object_contact_requests r WHERE r.number=d.number) targeted
         FROM documents d LEFT JOIN regional_lookups j ON j.document_id=d.id AND j.version=coalesce(d.current_hash,'')
         LEFT JOIN public_permit_cards card ON card.document_id=d.id
         WHERE d.object_id IN ({slots}) AND d.source='edessb' ORDER BY d.issued DESC,d.id DESC""",members)
@@ -201,6 +201,19 @@ def _recent_card(row,stamp):
     try:data=json.loads(row['payload'])
     except (ValueError,TypeError):return False
     return isinstance(data,dict) and data.get('_format')==2 and data.get('_hash')==row['current_hash']
+
+def contact_worker_status(c,stamp,phase=None):
+    c.execute("CREATE TABLE IF NOT EXISTS contact_worker_state(id INTEGER PRIMARY KEY CHECK(id=1), phase TEXT NOT NULL, stamp TEXT NOT NULL)")
+    if phase is not None:
+        with c:c.execute("INSERT OR REPLACE INTO contact_worker_state VALUES(1,?,?)",(phase,stamp))
+        return
+    row=c.execute('SELECT phase,stamp FROM contact_worker_state WHERE id=1').fetchone()
+    if not row:return {'worker_state':'unavailable','worker_phase':None}
+    age=(dt.datetime.fromisoformat(stamp)-dt.datetime.fromisoformat(row['stamp'])).total_seconds()
+    phase=row['phase']
+    # Public lookups can wait on network and imports can take minutes.
+    return {'worker_state':'unavailable' if age>180 and phase=='idle' else
+            'delayed' if age>90 else 'active','worker_phase':phase,'worker_updated':row['stamp']}
 
 def object_contact_lookup(c,members,request=False):
     stamp=now()
@@ -214,12 +227,12 @@ def object_contact_lookup(c,members,request=False):
              JOIN regional_lookups j USING(number) WHERE j.state IN ('queued','running')""").fetchone()[0]
         capacity=max(0,min(OBJECT_CONTACT_LIMIT,100-outstanding))
         for d in docs:
-            if _recent_card(d,stamp) or d['state']=='running':continue
+            if _recent_card(d,stamp):continue
             if d['state'] in ('no_card','failed') and d['due']>_after(stamp,-3600):continue
             exists=c.execute('SELECT 1 FROM object_contact_requests WHERE number=?',(d['number'],)).fetchone()
-            if d['state']=='queued' and exists:continue
+            if d['state'] in ('queued','running') and exists:continue
             if not capacity:break
-            c.execute("""INSERT INTO regional_lookups(number,document_id,version,state,due) VALUES(?,?,?,'queued',?)
+            if d['state'] not in ('queued','running'):c.execute("""INSERT INTO regional_lookups(number,document_id,version,state,due) VALUES(?,?,?,'queued',?)
                 ON CONFLICT(number) DO UPDATE SET version=excluded.version,state='queued',
                  attempts=0,due=excluded.due,phones=0,error=NULL WHERE regional_lookups.state!='running'""",
                  (d['number'],d['id'],d['current_hash'] or '',stamp))
@@ -227,17 +240,25 @@ def object_contact_lookup(c,members,request=False):
             capacity-=1
         c.commit()
         docs=object_contact_documents(c,members)
-    known=checked=pending=failed=0
+    known=checked=pending=failed=running=targeted=0
+    waits=[]
     for d in docs:
         fresh=_recent_card(d,stamp)
         checked+=bool(fresh)
         if fresh:continue
-        if d['state'] in ('queued','running'):pending+=1
+        if d['state'] in ('queued','running'):
+            pending+=1
+            targeted+=bool(d['targeted'])
+            if d['state']=='running':running+=1
+            elif d['due']>stamp:waits.append(d['due'])
+            else:waits.append(stamp)
         elif d['state'] in ('no_card','failed'):failed+=1
         else:known+=1
-    clock=c.execute('SELECT due FROM regional_lookup_clock WHERE id=1 AND due>?',(stamp,)).fetchone() if pending else None
-    return {'total':len(docs),'checked':checked,'pending':pending,'failed':failed,'unsearched':known,
-            'waiting_for_portal':bool(clock and clock[0]>_after(stamp,90))}
+    clock=c.execute('SELECT due FROM regional_lookup_clock WHERE id=1 AND due>?',(stamp,)).fetchone()
+    retry=max(clock[0] if clock else stamp,min(waits) if waits else stamp)
+    return {'total':len(docs),'checked':checked,'pending':pending,'running':running,'targeted':targeted,'failed':failed,'unsearched':known,
+            'retry_at':retry if retry>stamp else None,'waiting_for_portal':bool(clock and clock[0]>_after(stamp,90)),
+            **contact_worker_status(c,stamp)}
 
 def _pause(c, stamp):
     c.execute('INSERT INTO regional_lookup_clock VALUES(1,?) ON CONFLICT(id) DO UPDATE SET due=max(due,excluded.due)',(stamp,))

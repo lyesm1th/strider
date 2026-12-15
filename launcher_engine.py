@@ -228,6 +228,10 @@ class Runtime:
     def __init__(self,root):
         self.root=Path(root).resolve(); self.state_path=self.root/'state'/'current.json'; self.settings=read_json(self.root/'config'/'launcher.json'); self.server=None; self.worker=None
         self.port=int(self.settings.get('port',8765))
+        self._worker_release=None
+        self._worker_started=None
+        self._worker_next=None
+        self._worker_failures=0
     @property
     def current(self): return release_id(read_json(self.state_path)['release'])
     def folder(self,release=None): return self.root/'app'/'versions'/release_id(release or self.current)
@@ -250,6 +254,39 @@ class Runtime:
             except (OSError,ValueError): pass
             time.sleep(.2)
         raise RuntimeError('Сервер не пройшов перевірку запуску')
+    def _spawn_worker(self,release):
+        return self.spawn(['worker.py','--config',str(self.root/'config'/'sources.json'),
+                           '--backup-dir',str(self.root/'backups'/'daily'),'--no-backup'],release,'worker.log')
+    def supervise_worker(self,at=None):
+        # Called by the launcher only while it is idle, not during close,
+        # update or demo. Never replace a live process (a long import is valid).
+        if not self._worker_release or not self.server or self.server.poll() is not None:
+            return False
+        stamp=time.monotonic() if at is None else at
+        if self.worker and self.worker.poll() is None:
+            if self._worker_started is not None and stamp-self._worker_started>=90:
+                self._worker_failures=0
+            self._worker_next=None
+            return False
+        delays=(3,10,30,60,120)
+        if self._worker_failures>=len(delays): return False
+        if self._worker_next is None:
+            self._worker_next=stamp+delays[self._worker_failures]
+        if stamp<self._worker_next: return False
+        self._worker_failures+=1
+        self._worker_next=None
+        try:
+            self.worker=self._spawn_worker(self._worker_release)
+        except OSError as exc:
+            # Keep the application open even if the background process cannot start.
+            try:
+                with (self.root/'logs'/'worker.log').open('a',encoding='utf-8') as out:
+                    out.write(f'\n[launcher] Worker restart failed ({type(exc).__name__}).\n')
+            except OSError:
+                pass
+            return False
+        self._worker_started=stamp
+        return True
     def start(self,release=None,demo=False):
         if self.server and self.server.poll() is None: return
         self.stop(); release=release or self.current; token=uuid.uuid4().hex
@@ -261,9 +298,16 @@ class Runtime:
                        '--team-cert',str(team['cert']),'--team-key',str(team['key'])]
             self.server=self.spawn(args,release,'server.log',{'STRIDER_INSTANCE':token})
             self.ready(token)
-            if not demo: self.worker=self.spawn(['worker.py','--config',str(self.root/'config'/'sources.json'),'--backup-dir',str(self.root/'backups'/'daily'),'--no-backup'],release,'worker.log')
+            if not demo:
+                self.worker=self._spawn_worker(release)
+                self._worker_release=release
+                self._worker_started=time.monotonic()
         except Exception: self.stop(); raise
     def stop(self):
+        self._worker_release=None
+        self._worker_started=None
+        self._worker_next=None
+        self._worker_failures=0
         for p in (self.worker,self.server):
             if p and p.poll() is None:
                 p.terminate()

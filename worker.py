@@ -239,16 +239,28 @@ def live_schedule(c,auto):
     sweep_request(c)
   return sweep_tick(c)
 
+def worker_config(path):
+ try:
+  conf=json.loads(Path(path).read_text(encoding='utf-8-sig'))
+  if not isinstance(conf,dict) or any(not isinstance(v,dict) for v in conf.values()):raise ValueError()
+  return conf
+ except FileNotFoundError:return {}
+ except (OSError,ValueError):
+  # A malformed optional config cannot stop explicit object requests.
+  return {'edessb_registry':{'enabled':False}}
+
 def main():
  p=argparse.ArgumentParser();p.add_argument('--config',default='sources.json');p.add_argument('--once',action='store_true');p.add_argument('--no-backup',action='store_true');p.add_argument('--backup-dir',default='backups');p.add_argument('--retention',type=int,default=30);a=p.parse_args();c=connect();init(c)
  while True:
-  conf=json.loads(Path(a.config).read_text(encoding='utf-8')) if Path(a.config).exists() else {}
-  from edessb_details import fresh_tick,regional_tick,public_company_tick
+  conf=worker_config(a.config)
+  from edessb_details import fresh_tick,regional_tick,public_company_tick,contact_worker_status
+  contact_worker_status(c,now(),'contacts')
   contact_work=False
   try:
    with lock('registry:public-pages'):
     contact_work=regional_tick(c,target_only=True) or public_company_tick(c)
   except (RuntimeError,sqlite3.Error):c.rollback()
+  contact_worker_status(c,now(),'registry')
   busy=registry_iteration(c,conf.get('edessb_registry',{}))
   if not busy and not contact_work:
    try:
@@ -256,8 +268,10 @@ def main():
      if not fresh_tick(c):regional_tick(c)
    except (RuntimeError,sqlite3.Error):c.rollback()
   for name,cfg in conf.items():
-   if name=="edessb_registry":continue
-   c.execute('INSERT INTO sources(name,url,interval_hours,enabled) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET url=excluded.url,interval_hours=excluded.interval_hours,enabled=excluded.enabled',(name,cfg['url'],max(1,int(cfg.get('interval_hours',24))),int(bool(cfg.get('enabled')))));c.commit()
+   if name=="edessb_registry" or not isinstance(cfg.get('url'),str):continue
+   try:interval=max(1,int(cfg.get('interval_hours',24)))
+   except (ValueError,TypeError,OverflowError):continue
+   c.execute('INSERT INTO sources(name,url,interval_hours,enabled) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET url=excluded.url,interval_hours=excluded.interval_hours,enabled=excluded.enabled',(name,cfg['url'],interval,int(bool(cfg.get('enabled')))));c.commit()
    r=c.execute('SELECT * FROM sources WHERE name=?',(name,)).fetchone()
    if r['enabled'] and (not r['last_attempt'] or dt.datetime.fromisoformat(r['last_attempt'])+dt.timedelta(hours=r['interval_hours'])<=dt.datetime.now(dt.timezone.utc)):
     try:run_source(c,name,cfg)
@@ -269,6 +283,7 @@ def main():
     if ok:os.replace(tmp,out)
    for f in Path(a.backup_dir).glob(DB.stem+'-*.sqlite3'):
     if time.time()-f.stat().st_mtime>max(1,a.retention)*86400:f.unlink()
+  contact_worker_status(c,now(),'idle')
   if a.once:break
   # Wake near a scheduled card/page retry rather than waiting another polling cycle.
   due=c.execute("""SELECT min(a.retry_due) FROM live_sweep_areas a JOIN live_sweeps s ON s.id=a.sweep

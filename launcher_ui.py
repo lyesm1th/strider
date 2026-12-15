@@ -206,6 +206,7 @@ class Window:
         self.refresh_version()
         self.submit('startup-check' if self.auto_check.get() else 'start', self.startup_check if self.auto_check.get() else self.start_local)
         root.after(200, self.drain)
+        root.after(3000, self.worker_tick)
         root.after(6*60*60*1000, self.backup_tick)
         if minimized:
             root.after(300, root.iconify)
@@ -558,6 +559,13 @@ class Window:
     def startup_check(self):
         self.runtime.start()
         return self.probe(True)
+
+    def worker_tick(self):
+        if self.closing or self.close_requested:
+            return
+        if not self.busy and not self.demo:
+            self.runtime.supervise_worker()
+        self.root.after(3000,self.worker_tick)
 
     def backup_tick(self):
         if not self.demo:
